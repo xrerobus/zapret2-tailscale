@@ -22,6 +22,13 @@ compiler for the current user in its tool cache. Pass `-Iscc` to use an existing
 compiler. GNU Rust builds must also stage their `WebView2Loader.dll` next to the
 GUI and service; the normal MSVC CI build links the loader statically.
 
+The build script also downloads the official Tailscale MSI from
+`https://pkgs.tailscale.com/stable/`, verifies its Authenticode signature
+(publisher `Tailscale Inc.`) and bundles it. Setup installs it silently when
+Tailscale is absent and reapplies `tailscale set --auto-update=false
+--update-check=false` after every install so the app owns Tailscale updates.
+Uninstalling this app never removes Tailscale. See `docs/TAILSCALE.md`.
+
 Quit the running application through its tray menu before installing, upgrading
 or removing it. Closing the window only hides it. Setup checks the GUI and
 service mutexes and does not terminate an active connection.

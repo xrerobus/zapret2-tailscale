@@ -34,6 +34,12 @@
           "url": "https://one.one.one.one/"
         },
         {
+          "url": "https://login.tailscale.com/*"
+        },
+        {
+          "url": "https://controlplane.tailscale.com/*"
+        },
+        {
           "url": "tg://*"
         }
       ]

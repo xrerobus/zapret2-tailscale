@@ -25,6 +25,141 @@ use crate::platform::process::{
     discover_strategies, kill_stray_winws2_processes, resolve_binaries, LuaStrategy, ZapretBinaries,
 };
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TailscaleUpResult {
+    pub auth_url: Option<String>,
+}
+
+#[tauri::command]
+pub async fn get_tailscale_status(
+    state: State<'_, AppState>,
+) -> Result<crate::tailscale::types::TailscaleView, String> {
+    use crate::tailscale::{cli, types::{RawStatus, TailscaleView}};
+    let backend = state.backend.read().clone();
+    let guard = backend.get_status().await.exit_guard;
+    match cli::status_json().await {
+        Ok(raw) => {
+            // status --json already carries the client version in recent
+            // releases; only run `tailscale version` when it is absent.
+            let cli_version = if raw.version_string().is_some() {
+                None
+            } else {
+                cli::cli_version().await
+            };
+            let mut view = TailscaleView::from((raw, cli_version, guard));
+            view.prefs = cli::prefs_state().await;
+            Ok(view)
+        }
+        Err(err) => {
+            let mut view = TailscaleView::from((RawStatus {
+                backend_state: "Unavailable".into(),
+                ..Default::default()
+            }, None, guard));
+            view.installed = cli::is_installed();
+            view.error = Some(err.message);
+            Ok(view)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn tailscale_up() -> Result<TailscaleUpResult, String> {
+    let auth_url = crate::tailscale::cli::up_and_get_auth_url().await?;
+    Ok(TailscaleUpResult { auth_url })
+}
+
+#[tauri::command]
+pub async fn tailscale_down() -> Result<(), String> {
+    crate::tailscale::cli::down().await
+}
+
+#[tauri::command]
+pub async fn tailscale_logout() -> Result<(), String> {
+    crate::tailscale::cli::logout().await
+}
+
+#[tauri::command]
+pub async fn tailscale_apply_prefs(
+    patch: crate::tailscale::cli::PrefsPatch,
+) -> Result<(), String> {
+    crate::tailscale::cli::apply_prefs(&patch).await
+}
+
+/// Pauses the bypass first (when it is running), then switches the exit node.
+/// If the CLI call fails, the pause is rolled back and the same preset resumes.
+#[tauri::command]
+pub async fn tailscale_set_exit_node(
+    state: State<'_, AppState>,
+    target: Option<String>,
+) -> Result<(), String> {
+    if let Some(ref node) = target {
+        let backend = state.backend.read().clone();
+        backend.pause_for_exit_node().await?;
+        if let Err(e) = crate::tailscale::cli::set_exit_node(Some(node)).await {
+            let _ = backend.cancel_exit_node_pause().await;
+            return Err(e);
+        }
+        Ok(())
+    } else {
+        // The exit-node guard observes the stable "no output status" and
+        // resumes a bypass it paused automatically.
+        crate::tailscale::cli::set_exit_node(None).await
+    }
+}
+
+#[tauri::command]
+pub async fn get_tailscale_update_status() -> Result<
+    crate::tailscale::update::TailscaleUpdateStatus,
+    String,
+> {
+    crate::tailscale::update::get_tailscale_update_status().await
+}
+
+#[tauri::command]
+pub async fn set_tailscale_auto_update(enabled: bool) -> Result<bool, String> {
+    crate::tailscale::update::set_tailscale_auto_update(enabled).await
+}
+
+#[tauri::command]
+pub async fn check_tailscale_update() -> Result<
+    crate::tailscale::update::TailscaleUpdateStatus,
+    String,
+> {
+    crate::tailscale::update::check_tailscale_update().await
+}
+
+#[tauri::command]
+pub async fn install_tailscale_update() -> Result<
+    crate::tailscale::update::TailscaleUpdateStatus,
+    String,
+> {
+    crate::tailscale::update::install_tailscale_update().await
+}
+
+/// Opens the official Tailscale tray client for rare functions not mirrored
+/// in our UI (Serve/Funnel, Taildrop, SSH session UI, ...).
+#[tauri::command]
+pub async fn open_tailscale_client() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let exe = std::path::PathBuf::from(root)
+            .join("Tailscale")
+            .join("tailscale-ipn.exe");
+        if !exe.exists() {
+            return Err(format!("Официальный клиент Tailscale не найден: {}", exe.display()));
+        }
+        std::process::Command::new(&exe)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить официальный клиент Tailscale: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Официальный клиент Tailscale доступен только в Windows".into())
+    }
+}
+
 /// Combined system status response for frontend initial render and heartbeat.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SystemStatusResponse {

@@ -45,7 +45,7 @@ use crate::engine::supervisor::SupervisorState;
 use crate::platform::settings::{settings_snapshot, update_settings};
 
 /// GitHub API endpoint for the latest zapret2-gui release.
-const GITHUB_API_LATEST: &str = "https://api.github.com/repos/mqclass/zapret2-gui/releases/latest";
+const GITHUB_API_LATEST: &str = "https://api.github.com/repos/xrerobus/zapret2-tailscale/releases/latest";
 /// GitHub API rejects requests without a User-Agent (HTTP 403), even on a
 /// perfectly working network — this is not a "block", it is our bug if missing.
 const USER_AGENT: &str = "zapret2-gui-updater";

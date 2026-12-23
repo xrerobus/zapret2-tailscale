@@ -71,6 +71,9 @@ pub enum ProcessError {
     #[error("Транспорт: {0}")]
     Transport(String),
 
+    #[error("EXIT_NODE_ACTIVE: Обход DPI приостановлен, пока активен exit-node Tailscale.")]
+    ExitNodeActive,
+
     #[error("I/O error during process management: {0}")]
     Io(#[from] io::Error),
 }

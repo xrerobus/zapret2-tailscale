@@ -1,13 +1,13 @@
 import React from "react";
 import { motion } from "framer-motion";
-import { House, Layers, Globe2, Activity, Settings, SlidersHorizontal, Send } from "lucide-react";
+import { House, Layers, Globe2, Activity, Settings, SlidersHorizontal, Send, Waypoints } from "lucide-react";
 import { handleTitleMouseDown } from "../utils/windowDrag";
 import { useI18n } from "../i18n";
 import { SupervisorState, SplitTunnelMode } from "../types";
 import { EngineUptime } from './EngineUptime';
 import { SupportButton } from './SupportButton';
 
-export const NAV_ORDER = ["dashboard", "presets", "dns", "telegram", "diagnostics", "settings"] as const;
+export const NAV_ORDER = ["dashboard", "presets", "dns", "telegram", "tailscale", "diagnostics", "settings"] as const;
 export type NavTab = typeof NAV_ORDER[number];
 
 interface SidebarProps {
@@ -31,6 +31,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
       { id: "presets", label: t.nav.presets, icon: Layers },
       { id: "dns", label: t.nav.dns, icon: Globe2 },
       { id: "telegram", label: "Telegram", icon: Send },
+      { id: "tailscale", label: t.nav.tailscale, icon: Waypoints },
       { id: "diagnostics", label: t.nav.diagnostics, icon: Activity },
       { id: "settings", label: t.nav.settings, icon: Settings },
     ];

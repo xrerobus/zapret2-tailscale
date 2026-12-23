@@ -335,6 +335,9 @@ pub struct SupervisorStatus {
     /// last start attempt did not end in a recognized failure.
     #[serde(default)]
     pub last_engine_error: Option<String>,
+    /// Exit-node guard snapshot (Tailscale pause reason / pending resume).
+    #[serde(default)]
+    pub exit_guard: crate::tailscale::types::ExitGuardView,
     /// App split as configured right now in settings ("disabled" |
     /// "allowlist" | "blocklist"). Always live, even while stopped.
     #[serde(default)]
@@ -388,6 +391,8 @@ enum StartMode {
     User,
     Probe,
     Recovery,
+    /// Resume after the exit-node guard saw the exit node disappear.
+    Guard,
 }
 
 /// The main Supervisor managing the WinDivert and winws2 lifecycle.
@@ -449,6 +454,8 @@ pub struct Supervisor {
     recovery_tx: UnboundedSender<(u64, Option<String>, Option<Vec<String>>)>,
     recovery_rx: Arc<Mutex<Option<UnboundedReceiver<(u64, Option<String>, Option<Vec<String>>)>>>>,
     recovery_worker_started: Arc<AtomicBool>,
+    exit_guard: Arc<Mutex<crate::tailscale::guard::ExitGuardMachine>>,
+    exit_guard_started: Arc<AtomicBool>,
 }
 
 impl Supervisor {
@@ -486,6 +493,8 @@ impl Supervisor {
             recovery_tx,
             recovery_rx: Arc::new(Mutex::new(Some(recovery_rx))),
             recovery_worker_started: Arc::new(AtomicBool::new(false)),
+            exit_guard: Arc::new(Mutex::new(crate::tailscale::guard::ExitGuardMachine::default())),
+            exit_guard_started: Arc::new(AtomicBool::new(false)),
         };
 
         // Spawn high-throughput micro-batching engine
@@ -502,6 +511,154 @@ impl Supervisor {
     /// The desktop owns the diagnostic loop, even when the service runs the engine.
     pub fn set_event_sink(&self, sink: Arc<dyn EventSink>) {
         self.sink.set(sink);
+    }
+
+    /// Starts the exit-node guard worker once per supervisor instance.
+    ///
+    /// Runs in `zapret2-svc.exe` (remote mode) and in the GUI process when
+    /// the engine runs locally (LOCAL fallback). An idle supervisor never has
+    /// a paused engine, so its guard never starts anything.
+    pub fn spawn_exit_guard(self: &Arc<Self>, restore_pending: bool) {
+        if self.exit_guard_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Only the process that owns the engine restores the persisted pause:
+        // the GUI would otherwise start a local engine next to a running svc.
+        if restore_pending {
+            let settings = crate::platform::settings::settings_snapshot();
+            if settings.tailscale_guard_pending {
+                *self.last_start_params.write() = (
+                    settings.tailscale_guard_strategy.clone(),
+                    settings.tailscale_guard_custom_args.clone(),
+                );
+                self.exit_guard.lock().restore_pending();
+                self.log(
+                    "warn",
+                    "Tailscale: восстановлена пауза обхода, сохранённая до перезапуска.",
+                );
+            }
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            use crate::tailscale::guard::{self, GuardAction};
+            let mut ticker = tokio::time::interval(guard::POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut previous_error: Option<String> = None;
+            loop {
+                ticker.tick().await;
+                let Some(supervisor) = weak.upgrade() else { break };
+                let (observation, error) = guard::observe_exit_node().await;
+                if error != previous_error {
+                    if let Some(message) = &error {
+                        supervisor.log("warn", &format!("Tailscale: {message}"));
+                    }
+                    previous_error = error.clone();
+                }
+                let running = *supervisor.state.read() == SupervisorState::Running;
+                let action = {
+                    let mut machine = supervisor.exit_guard.lock();
+                    machine.record_error(error);
+                    machine.on_tick(observation, running, Instant::now())
+                };
+                match action {
+                    GuardAction::PauseForExitNode => {
+                        supervisor.log(
+                            "warn",
+                            "Активен exit-node Tailscale: обход DPI приостанавливается (WinDivert освобождается).",
+                        );
+                        let pending = true;
+                        supervisor.persist_guard_pending(pending);
+                        if let Err(e) = supervisor.stop_inner(false).await {
+                            supervisor.exit_guard.lock().record_error(Some(format!(
+                                "Не удалось приостановить обход: {e}"
+                            )));
+                            supervisor.log(
+                                "error",
+                                &format!("Exit-node guard: не удалось остановить движок: {e}"),
+                            );
+                        }
+                    }
+                    GuardAction::ResumeAfterExitNode => {
+                        let (strategy_id, custom_args) =
+                            supervisor.last_start_params.read().clone();
+                        supervisor.log(
+                            "info",
+                            "Exit-node Tailscale отключён: возобновление обхода DPI...",
+                        );
+                        if let Err(e) = supervisor
+                            .clone()
+                            .request_start(strategy_id, custom_args, StartMode::Guard)
+                            .await
+                        {
+                            let message = format!("Не удалось возобновить обход: {e}");
+                            supervisor.exit_guard.lock().record_error(Some(message.clone()));
+                            supervisor.log("error", &format!("Exit-node guard: {message}"));
+                        } else {
+                            supervisor.exit_guard.lock().on_resumed();
+                            supervisor.persist_guard_pending(false);
+                        }
+                    }
+                    GuardAction::None => {}
+                }
+                let pending = {
+                    let machine = supervisor.exit_guard.lock();
+                    let snap = machine.snapshot();
+                    snap.paused || snap.resume_pending
+                };
+                if crate::platform::settings::settings_snapshot().tailscale_guard_pending != pending {
+                    supervisor.persist_guard_pending(pending);
+                }
+            }
+        });
+    }
+
+    /// Remembers (or clears) the guard pause in settings so a service restart
+    /// or reboot can still resume the same preset once the exit node is gone.
+    fn persist_guard_pending(&self, pending: bool) {
+        let (strategy_id, custom_args) = if pending {
+            let (id, args) = self.last_start_params.read().clone();
+            (id, args)
+        } else {
+            (None, None)
+        };
+        if let Err(error) = crate::platform::settings::update_settings(|s| {
+            s.tailscale_guard_pending = pending;
+            s.tailscale_guard_strategy = strategy_id;
+            s.tailscale_guard_custom_args = custom_args;
+        }) {
+            self.log("warn", &format!("Exit-node guard: не удалось сохранить паузу: {error}"));
+        }
+    }
+
+    /// UI-initiated pause before switching to a Tailscale exit node.
+    /// Arms a pending resume only when the bypass was actually running.
+    pub async fn pause_for_exit_node(self: Arc<Self>) -> Result<(), ProcessError> {
+        if *self.state.read() != SupervisorState::Running {
+            return Ok(());
+        }
+        self.exit_guard.lock().arm_manual_pause();
+        self.persist_guard_pending(true);
+        if let Err(e) = self.stop_inner(false).await {
+            self.exit_guard.lock().cancel_manual_pause();
+            self.persist_guard_pending(false);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Rolls back an armed pause when the CLI call failed, resuming the same
+    /// preset if it had been running.
+    pub async fn cancel_exit_node_pause(self: Arc<Self>) -> Result<(), ProcessError> {
+        let should_resume = self.exit_guard.lock().cancel_manual_pause();
+        if should_resume {
+            self.persist_guard_pending(false);
+        }
+        if should_resume && *self.state.read() == SupervisorState::Stopped {
+            let (strategy_id, custom_args) = self.last_start_params.read().clone();
+            self.request_start(strategy_id, custom_args, StartMode::Guard)
+                .await?;
+        }
+        Ok(())
     }
 
     fn spawn_micro_batching_worker(&self, log_rx: Receiver<LogCommand>) {
@@ -650,6 +807,7 @@ impl Supervisor {
             uptime_secs,
             total_logs_buffered,
             last_engine_error,
+            exit_guard: self.exit_guard.lock().snapshot(),
             app_split_configured_mode,
             app_split_applied_mode,
             app_split_enforced,
@@ -692,6 +850,13 @@ impl Supervisor {
         custom_args: Option<Vec<String>>,
         mode: StartMode,
     ) -> Result<(), ProcessError> {
+        if mode != StartMode::Guard && self.exit_guard.lock().blocks_start() {
+            self.log(
+                "warn",
+                "Запуск заблокирован: активен exit-node Tailscale — обход DPI приостановлен.",
+            );
+            return Err(ProcessError::ExitNodeActive);
+        }
         *self.generation.write() += 1;
         // The recovery worker is spawned once, on the first user start. It
         // owns the restart path so the monitor never awaits a restart itself.
@@ -1626,6 +1791,16 @@ impl Supervisor {
 
     /// Stops the bypass engine and releases WinDivert.
     pub async fn stop(&self) -> Result<(), ProcessError> {
+        self.stop_inner(true).await
+    }
+
+    /// `clear_guard_resume` is false only when the guard itself pauses the
+    /// engine; a user-initiated stop cancels any pending automatic resume.
+    async fn stop_inner(&self, clear_guard_resume: bool) -> Result<(), ProcessError> {
+        if clear_guard_resume {
+            self.exit_guard.lock().clear_resume_on_user_stop();
+            self.persist_guard_pending(false);
+        }
         // A user stop cancels any pending WinDivert recovery restart and
         // dismisses its banner.
         *self.generation.write() += 1;

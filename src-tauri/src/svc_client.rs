@@ -304,6 +304,22 @@ impl SvcClient {
         Self::into_response(msg).map(|_| ())
     }
 
+    pub async fn exit_node_pause(&self) -> Result<(), String> {
+        let msg = self
+            .roundtrip(&ClientMessage::ExitNodePause)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::into_response(msg).map(|_| ())
+    }
+
+    pub async fn exit_node_cancel_pause(&self) -> Result<(), String> {
+        let msg = self
+            .roundtrip(&ClientMessage::ExitNodeCancelPause)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::into_response(msg).map(|_| ())
+    }
+
     pub async fn get_logs(&self, limit: usize) -> Result<Vec<LogEntry>, String> {
         let msg = self
             .roundtrip(&ClientMessage::GetLogs { limit })
@@ -547,6 +563,7 @@ impl SupervisorBackend {
                         uptime_secs: 0,
                         total_logs_buffered: 0,
                         last_engine_error: None,
+                        exit_guard: Default::default(),
                         app_split_configured_mode: None,
                         app_split_applied_mode: None,
                         app_split_enforced: false,
@@ -574,6 +591,24 @@ impl SupervisorBackend {
         match self {
             Self::Local(s) => s.stop().await.map_err(|e| e.to_string()),
             Self::Remote(c) => c.stop().await,
+        }
+    }
+
+    pub async fn pause_for_exit_node(&self) -> Result<(), String> {
+        match self {
+            Self::Local(s) => s.clone().pause_for_exit_node().await.map_err(|e| e.to_string()),
+            Self::Remote(c) => c.exit_node_pause().await,
+        }
+    }
+
+    pub async fn cancel_exit_node_pause(&self) -> Result<(), String> {
+        match self {
+            Self::Local(s) => s
+                .clone()
+                .cancel_exit_node_pause()
+                .await
+                .map_err(|e| e.to_string()),
+            Self::Remote(c) => c.exit_node_cancel_pause().await,
         }
     }
 

@@ -23,6 +23,8 @@ mod svc_server;
 
 #[path = "engine_api.rs"]
 mod engine_api;
+#[path = "tailscale/mod.rs"]
+mod tailscale;
 
 use std::sync::Arc;
 
@@ -146,6 +148,7 @@ async fn main() {
     let events = Arc::new(PipeSink::new());
     let sink: Arc<dyn EventSink> = events.clone();
     supervisor.set_event_sink(sink.clone());
+    supervisor.spawn_exit_guard(true);
 
     // The Telegram MTProto→WebSocket bridge lives here, not in the GUI
     // process: a GUI crash must not take the bridge down, just like it

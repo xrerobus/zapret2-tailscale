@@ -12,6 +12,7 @@ import {
   Send,
   Settings,
   Sparkles,
+  Waypoints,
   Square,
   Trash2,
   Zap,
@@ -194,6 +195,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
           keywords: "телеграм прокси мост mtproto workers proxy",
           icon: <Send className="h-4 w-4 text-ink3" />,
           run: () => onNavigateTab("telegram"),
+        },
+        {
+          id: "nav-tailscale",
+          group: "navigate",
+          title: t.nav.tailscale,
+          hint: t.nav.tailscaleSub,
+          keywords: "tailscale впн vpn exit node выходной узел",
+          icon: <Waypoints className="h-4 w-4 text-ink3" />,
+          run: () => onNavigateTab("tailscale"),
         },
         {
           id: "nav-diagnostics",

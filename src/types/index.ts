@@ -83,11 +83,21 @@ export interface SupervisorStatus {
   app_split_not_enforced_reason?: string | null;
   /** Split tunnel mode the running engine was launched with ("full" | "strict" | "game_mode"); null when it does not apply to the active strategy. Absent from older backends. */
   split_tunnel_applied_mode?: string | null;
+  /** Exit-node guard state: Tailscale bypass paused / resume pending. */
+  exit_guard?: ExitGuardView;
+}
+
+/** Tailscale exit-node guard snapshot (`tailscale::types::ExitGuardView`). */
+export interface ExitGuardView {
+  exit_node_active: boolean;
+  paused: boolean;
+  resume_pending: boolean;
+  last_error: string | null;
 }
 
 /** Fields consumed by the shell. Uptime has its own narrow subscription. */
 export type EngineViewStatus = Pick<SupervisorStatus, 'state' | 'pid' | 'active_strategy' |
-  'active_custom_args' | 'last_engine_error' | 'split_tunnel_applied_mode'>;
+  'active_custom_args' | 'last_engine_error' | 'split_tunnel_applied_mode' | 'exit_guard'>;
 
 export interface TelegramRoutes {
   workers: string[];
@@ -284,6 +294,13 @@ export interface AppSettings {
   notifications_enabled?: boolean;
   auto_update_enabled?: boolean;
   last_update_check?: number | null;
+  tailscale_auto_update_enabled?: boolean;
+  tailscale_last_update_check?: number | null;
+  tailscale_last_update_error?: string | null;
+  /** Exit-node guard: the bypass is paused and will resume once the exit node is gone. */
+  tailscale_guard_pending?: boolean;
+  tailscale_guard_strategy?: string | null;
+  tailscale_guard_custom_args?: string[] | null;
   /** Watchdog: background strategy re-checks with auto-escalation. */
   watchdog_enabled?: boolean;
   /** Watchdog check interval in minutes. */

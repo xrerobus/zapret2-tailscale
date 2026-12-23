@@ -7,6 +7,7 @@ mod engine;
 mod svc_client;
 mod svc_ipc;
 mod platform;
+mod tailscale;
 
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -187,6 +188,7 @@ async fn main() {
                 let tgproxy_backend = app_state.tgproxy.clone();
                 let exit_started = app_state.exit_started.clone();
                 let start_gate = app_state.start_gate.clone();
+                let local_supervisor = supervisor.clone();
                 let handle_clone = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let _start_guard = start_gate.write().await;
@@ -265,13 +267,29 @@ async fn main() {
                     // probe the backend is final with respect to this
                     // probe, whichever way it went — Remote, still
                     // Local, or errored.
-                    crate::commands::restore_classifier_session_at_startup(backend, restored)
+                    // Only the engine owner runs the guard: the service when
+                    // one is attached, the local supervisor otherwise. The
+                    // persisted pause is restored only by that owner. Runs
+                    // before the classifier dead-man restore so a restored
+                    // start is still blocked while an exit node is active.
+                    let backend_after = backend.read().clone();
+                    if matches!(
+                        backend_after,
+                        crate::svc_client::SupervisorBackend::Local(_)
+                    ) {
+                        local_supervisor.spawn_exit_guard(true);
+                    }
+                    crate::commands::restore_classifier_session_at_startup(backend.clone(), restored)
                         .await;
                 });
             }
             let sink: Arc<dyn crate::engine::EventSink> =
                 Arc::new(crate::engine::TauriSink::new(handle.clone()));
             supervisor.set_event_sink(sink.clone());
+            // Daily Tailscale update check (respects the user's toggle and 24h interval).
+            tauri::async_runtime::spawn(async {
+                crate::tailscale::update::auto_check_if_due().await;
+            });
             tgproxy.set_event_sink(sink);
 
             // If the Telegram proxy was left enabled, restore it (best-effort).
@@ -321,6 +339,7 @@ async fn main() {
             // Build System Tray Menu
             let toggle_item = MenuItem::with_id(app, "toggle", "Открыть окно zapret2", true, None::<&str>)?;
             let start_item = MenuItem::with_id(app, "start", "Включить обход", true, None::<&str>)?;
+            let start_item_for_tray = start_item.clone();
             let stop_item = MenuItem::with_id(app, "stop", "Выключить обход", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Выход из программы", true, None::<&str>)?;
 
@@ -339,7 +358,7 @@ async fn main() {
                 None => tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).expect("Failed to load embedded tray icon"),
             };
 
-            let _tray = TrayIconBuilder::new()
+            let tray = TrayIconBuilder::new()
                 .menu(&tray_menu)
                 .icon(icon)
                 .tooltip("zapret2")
@@ -408,6 +427,35 @@ async fn main() {
                 })
                 .build(app)?;
 
+            // Tray indicator so the exit-node pause is visible with the window closed.
+            let _tray = tray.clone();
+            let guard_tray = tray;
+            let guard_start_item = start_item_for_tray;
+            let guard_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_label: Option<String> = None;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let backend = guard_app.state::<AppState>().backend.read().clone();
+                    let (status, _) = backend.status_with_freshness().await;
+                    let paused = status.exit_guard.paused || status.exit_guard.resume_pending;
+                    let label = if paused {
+                        "Включить обход (пауза: exit-node Tailscale)"
+                    } else {
+                        "Включить обход"
+                    };
+                    if last_label.as_deref() != Some(label) {
+                        let _ = guard_start_item.set_text(label);
+                        let _ = guard_tray.set_tooltip(Some(if paused {
+                            "zapret2 — пауза: активен exit-node Tailscale"
+                        } else {
+                            "zapret2"
+                        }));
+                        last_label = Some(label.to_string());
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -415,6 +463,17 @@ async fn main() {
             network::set_network_preferences,
             commands::get_system_status,
             commands::get_supervisor_status,
+            commands::get_tailscale_status,
+            commands::tailscale_up,
+            commands::tailscale_down,
+            commands::tailscale_logout,
+            commands::tailscale_apply_prefs,
+            commands::tailscale_set_exit_node,
+            commands::open_tailscale_client,
+    commands::get_tailscale_update_status,
+    commands::set_tailscale_auto_update,
+    commands::check_tailscale_update,
+    commands::install_tailscale_update,
             commands::list_strategies,
             commands::start_supervisor,
             commands::stop_supervisor,

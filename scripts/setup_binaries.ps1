@@ -302,7 +302,7 @@ $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer
 if (-not (Test-Path $VsWhere)) {
     throw "Monkey setup: vswhere.exe not found - Visual Studio 2022 or later is required to build the renamed WinDivert.dll."
 }
-$MsBuild = & $VsWhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+$MsBuild = & $VsWhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
 if (-not $MsBuild -or -not (Test-Path $MsBuild)) {
     throw "Monkey setup: MSBuild not found via vswhere - Visual Studio 2022 or later with MSBuild is required."
 }
@@ -355,7 +355,7 @@ if (-not (Test-Path $TestC)) {
 $WdDllDir = Join-Path $WDSrc "dll"
 $WdInc = Join-Path $WDSrc "include"
 $WdC = Join-Path $WdDllDir "windivert.c"
-$VcVars = & $VsWhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+$VcVars = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
 if (-not $VcVars -or -not (Test-Path $VcVars)) {
     throw "Monkey setup: vcvars64.bat not found - cannot build the memmove tripwire test."
 }

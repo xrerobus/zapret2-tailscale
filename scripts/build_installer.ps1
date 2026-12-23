@@ -33,7 +33,18 @@ $signature = Get-AuthenticodeSignature -LiteralPath $webview
 if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {
     throw 'Microsoft WebView2 bootstrapper signature is not valid'
 }
-& $Iscc '/Qp' "/DPackageDir=$package" "/DOutputDir=$output" "/DAppVersion=$version" "/DWebViewSetup=$webview" (Join-Path $root 'installer\windows.iss')
+$tailscaleMsi = Join-Path $toolRoot 'tailscale-setup-amd64.msi'
+if (!(Test-Path -LiteralPath $tailscaleMsi)) {
+    $index = Invoke-RestMethod 'https://pkgs.tailscale.com/stable/?mode=json' -UseBasicParsing
+    $msiName = $index.MSIs.amd64
+    if ($msiName -notmatch '^tailscale-setup-[\d.]+-amd64\.msi$') { throw "Unexpected Tailscale MSI name: $msiName" }
+    Invoke-WebRequest "https://pkgs.tailscale.com/stable/$msiName" -OutFile $tailscaleMsi -UseBasicParsing
+}
+$tsSignature = Get-AuthenticodeSignature -LiteralPath $tailscaleMsi
+if ($tsSignature.Status -ne 'Valid' -or $tsSignature.SignerCertificate.Subject -notmatch 'O=Tailscale[ ,]+Inc') {
+    throw 'Tailscale MSI signature is not valid'
+}
+& $Iscc '/Qp' "/DPackageDir=$package" "/DOutputDir=$output" "/DAppVersion=$version" "/DWebViewSetup=$webview" "/DTailscaleMsi=$tailscaleMsi" (Join-Path $root 'installer\windows.iss')
 if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed: $LASTEXITCODE" }
 $setup = Join-Path $output "zapret2-v$version-windows-x64-setup.exe"
 if (!(Test-Path -LiteralPath $setup)) { throw 'Installer output missing' }

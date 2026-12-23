@@ -352,6 +352,20 @@ async fn handle_client<S>(
                         };
                         let _ = write_msg(&writer, &reply).await;
                     }
+                    ClientMessage::ExitNodePause => {
+                        let reply = match supervisor.clone().pause_for_exit_node().await {
+                            Ok(()) => ServerMessage::ok(),
+                            Err(e) => ServerMessage::err(e.to_string()),
+                        };
+                        let _ = write_msg(&writer, &reply).await;
+                    }
+                    ClientMessage::ExitNodeCancelPause => {
+                        let reply = match supervisor.clone().cancel_exit_node_pause().await {
+                            Ok(()) => ServerMessage::ok(),
+                            Err(e) => ServerMessage::err(e.to_string()),
+                        };
+                        let _ = write_msg(&writer, &reply).await;
+                    }
                 }
             }
             ev = subscription.next() => {

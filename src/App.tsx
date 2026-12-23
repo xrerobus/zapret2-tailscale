@@ -60,6 +60,7 @@ const PresetsView = React.lazy(() => import("./components/views/PresetsView").th
 const DnsView = React.lazy(() => import("./components/views/DnsView").then(m => ({ default: m.DnsView })));
 const DiagnosticsLogsView = React.lazy(() => import("./components/views/DiagnosticsLogsView").then(m => ({ default: m.DiagnosticsLogsView })));
 const SettingsView = React.lazy(() => import("./components/views/SettingsView").then(m => ({ default: m.SettingsView })));
+const TailscaleView = React.lazy(() => import("./components/views/TailscaleView").then(m => ({ default: m.TailscaleView })));
 
 const EXPERT_MODE_STORAGE_KEY = "zapret2.expert_mode";
 
@@ -770,7 +771,7 @@ export const App: React.FC = () => {
       privileges = { is_elevated, admin_gate_applicable };
     };
     const acceptStatus = (next: SupervisorStatus, fresh: boolean) => {
-      const { state, pid, active_strategy, active_custom_args, last_engine_error, split_tunnel_applied_mode } = next;
+      const { state, pid, active_strategy, active_custom_args, last_engine_error, split_tunnel_applied_mode, exit_guard } = next;
       uptime.publish(state === 'running' ? next.uptime_secs : 0);
       const prev = applied?.revision === statusRevision.current ? applied.status : undefined;
       if (!prev || applied?.fresh !== fresh) {
@@ -783,10 +784,18 @@ export const App: React.FC = () => {
         if (state === 'starting' || state === 'stopping') invalidateMetrics();
         else scheduleRefresh();
       }
+      const guard = exit_guard;
+      const prevGuard = prev?.exit_guard;
+      const guardSame = !prev || (
+        !!prevGuard?.exit_node_active === !!guard?.exit_node_active &&
+        !!prevGuard?.paused === !!guard?.paused &&
+        !!prevGuard?.resume_pending === !!guard?.resume_pending &&
+        (prevGuard?.last_error ?? null) === (guard?.last_error ?? null)
+      );
       if (prev && prev.state === state && prev.pid === pid && prev.active_strategy === active_strategy &&
         prev.active_custom_args === active_custom_args && prev.last_engine_error === last_engine_error &&
-        prev.split_tunnel_applied_mode === split_tunnel_applied_mode) return;
-      const status = { state, pid, active_strategy, active_custom_args, last_engine_error, split_tunnel_applied_mode };
+        prev.split_tunnel_applied_mode === split_tunnel_applied_mode && guardSame) return;
+      const status = { state, pid, active_strategy, active_custom_args, last_engine_error, split_tunnel_applied_mode, exit_guard: guard };
       applied = { revision: statusRevision.current, status, fresh };
       setStatus(status);
     };
@@ -1357,6 +1366,24 @@ export const App: React.FC = () => {
             isResolving={isResolvingConflicts}
           />
 
+          {/* Exit-node guard banner: the bypass is paused while a Tailscale
+              exit node is active and resumes automatically once it is gone. */}
+          {status.exit_guard && (status.exit_guard.paused || status.exit_guard.resume_pending) && (
+            <div className="flex items-start gap-3 rounded-panel border border-accent-line bg-accent-wash p-3">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-accent mt-0.5" />
+              <div className="min-w-0 text-xs">
+                <p className="font-semibold text-ink">{t.tailscale.guardTitle}</p>
+                <p className="mt-0.5 text-ink4">
+                  {status.exit_guard.last_error
+                    ? `${t.tailscale.guardError}: ${status.exit_guard.last_error}`
+                    : status.exit_guard.resume_pending
+                      ? t.tailscale.guardResumePending
+                      : t.tailscale.guardPaused}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Update availability banner (announces only — no silent
               downloads). Global, above every tab, like the conflict
               banner — it used to live in DashboardView only. */}
@@ -1448,6 +1475,8 @@ export const App: React.FC = () => {
           )}
 
           {activeTab === "telegram" && <TelegramView onRefreshLogs={handleRefreshLogs} />}
+
+          {activeTab === "tailscale" && <TailscaleView />}
 
           {activeTab === "settings" && (
             <SettingsView

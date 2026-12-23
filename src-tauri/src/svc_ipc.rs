@@ -111,6 +111,10 @@ pub enum ClientMessage {
     TgproxyTestConnection,
     /// Toggle LAN access (bind 0.0.0.0 for phones). Refused while running.
     TgproxySetLan { enabled: bool },
+    /// Pause the bypass before an exit node is switched on (exit-node guard).
+    ExitNodePause,
+    /// Roll back [`ExitNodePause`] when the CLI failed and resume the preset.
+    ExitNodeCancelPause,
 }
 
 /// A reply or pushed event from the service.

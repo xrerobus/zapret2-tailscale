@@ -1,5 +1,26 @@
 # Third-party notices
 
+## zapret2-gui (this fork)
+
+This project is a fork of [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui),
+licensed under the MIT License. The original copyright and license text are kept
+in the repository root (`LICENSE`) and in the application package.
+
+## Tailscale
+
+The Windows installer bundles the official Tailscale MSI
+(`tailscale-setup-<version>-amd64.msi`) and the application drives the official
+`tailscale.exe` / `tailscaled.exe` binaries. Tailscale is not modified.
+
+- Copyright (c) Tailscale Inc. and contributors.
+- License: BSD 3-Clause. Full text: https://github.com/tailscale/tailscale/blob/main/LICENSE
+- Sources: https://github.com/tailscale/tailscale
+- Downloads: https://pkgs.tailscale.com/stable/
+
+The Tailscale MSI and the application's own updater both verify the
+Authenticode signature (publisher `Tailscale Inc.`) before installing an
+update.
+
 ## WinDivert (hidden driver / Monkey)
 
 The hidden-driver (Monkey) mode ships a modified WinDivert DLL.

@@ -1,0 +1,82 @@
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to merge (empty = newest)"
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Merge upstream tag
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "xrerobus"
+          git config user.email "200251532+xrerobus@users.noreply.github.com"
+          git remote add upstream https://github.com/mqclass/zapret2-gui.git
+          git fetch --tags --force upstream
+
+          tag="${REQUESTED_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(git tag --list 'v*' --sort=-v:refname --merged=upstream/main 2>/dev/null | head -n1 || true)
+          fi
+          if [ -z "$tag" ]; then
+            echo "No upstream tag found"; echo "status=skip" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if git merge-base --is-ancestor "refs/tags/$tag" HEAD; then
+            echo "$tag already merged"; echo "status=skip" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git merge --no-edit "refs/tags/$tag"; then
+            echo "status=clean" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort || true
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish merged main and release tag
+        if: steps.merge.outputs.status == 'clean'
+        run: |
+          set -euo pipefail
+          git push origin main
+          tag="${{ steps.merge.outputs.tag }}"
+          # Tag triggers build.yml, which publishes the GitHub release.
+          git tag -f "$tag"
+          git push --force origin "refs/tags/$tag"
+
+      - name: Report conflict
+        if: steps.merge.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.merge.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title="Upstream sync: $TAG needs manual merge"
+          if gh issue list --state open --search "$title in:title" | grep -q "$title"; then
+            echo "Issue already open"
+            exit 0
+          fi
+          gh issue create --title "$title" --body "Automatic merge of upstream tag \`$TAG\` (mqclass/zapret2-gui) conflicts with \`main\`. Merge manually, resolve conflicts, and push the tag to publish a release. Nothing was published."

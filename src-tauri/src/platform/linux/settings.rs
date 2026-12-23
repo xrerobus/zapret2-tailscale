@@ -132,6 +132,24 @@ pub struct AppSettings {
     /// Unix timestamp of the last *successful* update check (scheduler bookkeeping).
     #[serde(default)]
     pub last_update_check: Option<u64>,
+    /// Whether the app checks pkgs.tailscale.com for Tailscale updates (Windows only).
+    #[serde(default = "default_true")]
+    pub tailscale_auto_update_enabled: bool,
+    /// Unix timestamp of the last *successful* Tailscale update check.
+    #[serde(default)]
+    pub tailscale_last_update_check: Option<u64>,
+    /// Last Tailscale update check/install error (cleared on success).
+    #[serde(default)]
+    pub tailscale_last_update_error: Option<String>,
+    /// Exit-node guard: the bypass is paused by us and must be resumed once the
+    /// exit node is gone. Owned by the service so it survives restarts/reboots.
+    #[serde(default)]
+    pub tailscale_guard_pending: bool,
+    /// Preset to resume after the exit node is cleared.
+    #[serde(default)]
+    pub tailscale_guard_strategy: Option<String>,
+    #[serde(default)]
+    pub tailscale_guard_custom_args: Option<Vec<String>>,
     /// Telegram MTProxy-mode sidecar: listen port (0 = default 1443).
     #[serde(default = "default_tgproxy_port")]
     pub tgproxy_port: u16,
@@ -292,6 +310,12 @@ impl Default for AppSettings {
             notifications_enabled: true,
             auto_update_enabled: true,
             last_update_check: None,
+            tailscale_auto_update_enabled: true,
+            tailscale_last_update_check: None,
+            tailscale_last_update_error: None,
+            tailscale_guard_pending: false,
+            tailscale_guard_strategy: None,
+            tailscale_guard_custom_args: None,
             tgproxy_port: 1443,
             tgproxy_secret: String::new(),
             tgproxy_enabled: false,

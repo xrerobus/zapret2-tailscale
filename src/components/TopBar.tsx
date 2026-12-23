@@ -107,6 +107,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       diagnostics: t.tabMeta.diagnosticsTitle,
       dns: t.tabMeta.dnsTitle,
       telegram: "Telegram",
+      tailscale: t.nav.tailscale,
       settings: t.tabMeta.settingsTitle,
     };
     const tabTitle = titles[activeTab] ?? t.tabMeta.dashboardTitle;
