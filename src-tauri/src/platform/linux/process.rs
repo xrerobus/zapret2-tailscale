@@ -64,6 +64,11 @@ pub enum ProcessError {
     #[error("SVC_UNREACHABLE: не удалось подключиться к службе zapret2-svc. Движок работает в службе (systemd), а не из интерфейса. Проверьте, что служба запущена: systemctl status zapret2-svc")]
     SvcUnreachable,
 
+    /// An active Tailscale exit node pauses the bypass; starting it would
+    /// fight the tunnel, so the start is refused with a user-facing marker.
+    #[error("EXIT_NODE_ACTIVE: активен exit-node Tailscale — обход DPI приостановлен. Отключите exit-node, чтобы возобновить.")]
+    ExitNodeActive,
+
     /// The engine cannot run on this platform as requested (e.g. a
     /// Flowseal strategy, whose `--dpi-desync` flags nfqws2 does not
     /// accept, or the nftables capture could not be installed). The

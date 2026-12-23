@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::platform::windows::settings::{settings_snapshot, update_settings};
+use crate::platform::settings::{settings_snapshot, update_settings};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 const MSI_BASE: &str = "https://pkgs.tailscale.com/stable/";
@@ -200,6 +200,7 @@ async fn download_msi(client: &reqwest::Client, url: &str, dest: &std::path::Pat
     std::fs::write(dest, &bytes).map_err(|e| format!("MSI write failed: {e}"))
 }
 
+#[cfg(windows)]
 fn run_msiexec(msi: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -215,6 +216,11 @@ fn run_msiexec(msi: &std::path::Path) -> Result<(), String> {
     } else {
         Err(format!("msiexec failed with code {:?}", status.code()))
     }
+}
+
+#[cfg(not(windows))]
+fn run_msiexec(_msi: &std::path::Path) -> Result<(), String> {
+    Err("Tailscale auto-update is supported on Windows only".into())
 }
 
 fn set_error(msg: Option<String>) {
