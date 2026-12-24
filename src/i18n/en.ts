@@ -1150,6 +1150,7 @@ export const en: Translations = {
     updateUnavailable: "Tailscale updater is unavailable in this build.",
     updateError: "Tailscale update error",
     updateDone: "Tailscale updated",
+    trademarkNotice: "Tailscale is a trademark of Tailscale Inc. This app is an independent project and is not affiliated with or endorsed by Tailscale Inc.",
   },
   transports: {
     title: "Transports (experimental)",

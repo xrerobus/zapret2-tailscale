@@ -54,7 +54,13 @@ loop, so the service-level guard pauses zapret automatically.
 - Auto-check runs at most once every 24 hours when the Tailscale auto-update
   toggle is enabled.
 
-## License
+## License and trademarks
 
-Tailscale is BSD 3-Clause, Copyright (c) Tailscale Inc. and contributors.
-See `docs/THIRD_PARTY_NOTICES.md`.
+Tailscale is licensed under BSD 3-Clause, Copyright (c) 2020 Tailscale Inc
+& contributors. The full license and patent grant ship with the app in
+`licenses/Tailscale-LICENSE.txt` and `licenses/Tailscale-PATENTS.txt`; see also
+`docs/THIRD_PARTY_NOTICES.md`.
+
+Tailscale and the Tailscale logo are trademarks of Tailscale Inc. This fork is
+an independent project, not affiliated with, sponsored or endorsed by
+Tailscale Inc., and uses no Tailscale logo.

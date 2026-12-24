@@ -1126,6 +1126,7 @@ export interface Translations {
     updateUnavailable: string;
     updateError: string;
     updateDone: string;
+    trademarkNotice: string;
   },
   transports: {
     title: string;

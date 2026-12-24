@@ -1150,6 +1150,7 @@ export const ru: Translations = {
     updateUnavailable: "Сервис обновлений Tailscale недоступен в этой сборке.",
     updateError: "Ошибка обновления Tailscale",
     updateDone: "Tailscale обновлён",
+    trademarkNotice: "Tailscale — торговая марка Tailscale Inc. Приложение независимо и не связано с Tailscale Inc. и не одобрено ею.",
   },
   transports: {
     title: "Транспорты (эксперимент)",

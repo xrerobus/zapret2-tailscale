@@ -19,6 +19,7 @@ AppVerName=zapret2-gui {#AppVersion}
 AppPublisher=xrerobus
 AppPublisherURL=https://github.com/xrerobus/zapret2-tailscale
 AppSupportURL=https://github.com/xrerobus/zapret2-tailscale/issues
+AppCopyright=zapret2-gui Contributors (MIT), fork 2026 xrerobus. Tailscale is a trademark of Tailscale Inc.
 DefaultDirName={autopf}\zapret2-gui
 DefaultGroupName=zapret2-gui
 DisableProgramGroupPage=yes

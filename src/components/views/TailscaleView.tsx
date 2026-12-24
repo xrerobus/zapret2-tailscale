@@ -827,6 +827,9 @@ export const TailscaleView: React.FC = () => {
           </>
         )}
       </Section>
+      <p className="px-1 pb-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+        {ts.trademarkNotice}
+      </p>
     </div>
   );
 };

@@ -2,6 +2,13 @@
   "name": "zapret2-gui",
   "private": true,
   "version": "1.7.0",
+  "description": "Fork of mqclass/zapret2-gui with the official Tailscale client integrated",
+  "license": "MIT",
+  "author": "xrerobus",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xrerobus/zapret2-tailscale.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

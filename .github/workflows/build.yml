@@ -150,6 +150,7 @@ jobs:
           Copy-Item -Path ./assets/screenshot.png, ./assets/screenshot-en.png, ./assets/themes.png, ./assets/themes-en.png, ./assets/support-*.svg -Destination "$pkgDir/assets/" -Force
           Copy-Item -Path ./CONFIG_GUIDE.md -Destination "$pkgDir/" -Force
           Copy-Item -Path ./LICENSE -Destination "$pkgDir/" -Force
+          Copy-Item -Path ./licenses -Destination "$pkgDir/licenses" -Recurse -Force
 
           # Create launch bat
           "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"zapret2.exe`"" | Set-Content -Path "$pkgDir/Запустить zapret2.bat" -Encoding ASCII

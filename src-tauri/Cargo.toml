@@ -3,6 +3,8 @@ name = "zapret2-supervisor"
 version = "1.7.0"
 description = "Desktop supervisor for zapret and zapret2"
 authors = ["zapret2-gui"]
+license = "MIT"
+repository = "https://github.com/xrerobus/zapret2-tailscale"
 edition = "2021"
 default-run = "zapret2-supervisor"
 

@@ -1150,6 +1150,7 @@ export const uk: Translations = {
     updateUnavailable: "Сервіс оновлень Tailscale недоступний у цій збірці.",
     updateError: "Помилка оновлення Tailscale",
     updateDone: "Tailscale оновлено",
+    trademarkNotice: "Tailscale — торгова марка Tailscale Inc. Застосунок незалежний, не пов'язаний із Tailscale Inc. і не схвалений нею.",
   },
   transports: {
     title: "Транспорти (експеримент)",

@@ -1,5 +1,9 @@
 # Поддержать zapret2-gui · Support zapret2-gui
 
+> **Это форк [xrerobus/zapret2-tailscale](https://github.com/xrerobus/zapret2-tailscale).** Страница поддержки сохранена от оригинального проекта [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui): пожертвования получает автор upstream, а не сопровождающий форка. Ошибки и предложения по интеграции Tailscale — в [Issues форка](https://github.com/xrerobus/zapret2-tailscale/issues/new/choose).
+>
+> **This is the fork [xrerobus/zapret2-tailscale](https://github.com/xrerobus/zapret2-tailscale).** This support page is kept from the upstream project [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui): donations go to the upstream author, not to the fork maintainer. Tailscale integration bugs and ideas belong in the [fork Issues](https://github.com/xrerobus/zapret2-tailscale/issues/new/choose).
+
 Я разрабатываю zapret2-gui в свободное время. Ваша поддержка помогает мне тестировать новые версии, оплачивать серверы и добавлять функции. Все возможности приложения доступны бесплатно. Спасибо за помощь!
 
 I develop zapret2-gui in my spare time. Your support helps me test releases, cover server costs and build new features. All app features are free. Thank you!
@@ -76,6 +80,7 @@ UQDOaRou4ziJICX4UO-lmH_x4kuIle1524pUgJmjjjEq5xsN
 
 ## Другие способы помочь · Other ways to help
 
-- [Поставить звезду на GitHub · Star the project](https://github.com/mqclass/zapret2-gui)
-- [Сообщить об ошибке · Report a bug](https://github.com/mqclass/zapret2-gui/issues/new/choose)
-- [Поделиться идеей · Suggest a feature](https://github.com/mqclass/zapret2-gui/discussions)
+- [Поставить звезду на GitHub · Star the repo (fork)](https://github.com/xrerobus/zapret2-tailscale)
+- [Сообщить об ошибке форка · Report a fork bug](https://github.com/xrerobus/zapret2-tailscale/issues/new/choose)
+- [Поделиться идеей · Suggest a feature](https://github.com/xrerobus/zapret2-tailscale/issues/new/choose)
+- [Оригинальный проект · Upstream project](https://github.com/mqclass/zapret2-gui)

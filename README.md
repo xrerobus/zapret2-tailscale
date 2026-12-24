@@ -1,4 +1,10 @@
-<h1 align="center">zapret2-gui</h1>
+<h1 align="center">zapret2-gui + Tailscale</h1>
+
+<p align="center">
+  <strong>Независимый форк</strong> <a href="https://github.com/mqclass/zapret2-gui">mqclass/zapret2-gui</a> (MIT) с интегрированным официальным клиентом Tailscale.<br />
+  Не связан с mqclass и Tailscale Inc. и не одобрен ими. Tailscale — торговая марка Tailscale Inc.<br />
+  Оригинальный проект развивает <a href="https://github.com/mqclass/zapret2-gui">mqclass</a>; изменения форка — вкладка Tailscale, пауза обхода при активном exit-node, автообновления форка и Tailscale.
+</p>
 
 <p align="center">
   Бесплатное приложение для Windows, чтобы пользоваться интернетом без возни с конфигами.<br />
@@ -6,15 +12,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mqclass/zapret2-gui/releases/latest"><img src="https://img.shields.io/github/v/release/mqclass/zapret2-gui?style=flat-square&label=Windows%20x64&color=EA580C" alt="Стабильная версия для Windows x64" /></a>
-  <a href="https://github.com/mqclass/zapret2-gui/releases"><img src="https://img.shields.io/github/downloads/mqclass/zapret2-gui/total?style=flat-square&label=Загрузки&color=475569" alt="Загрузки с GitHub" /></a>
+  <a href="https://github.com/xrerobus/zapret2-tailscale/releases/latest"><img src="https://img.shields.io/github/v/release/xrerobus/zapret2-tailscale?style=flat-square&label=Windows%20x64&color=EA580C" alt="Стабильная версия для Windows x64" /></a>
+  <a href="https://github.com/xrerobus/zapret2-tailscale/releases"><img src="https://img.shields.io/github/downloads/xrerobus/zapret2-tailscale/total?style=flat-square&label=Загрузки&color=475569" alt="Загрузки с GitHub" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="Лицензия MIT" /></a>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/mqclass/zapret2-gui/releases/latest">Скачать для Windows</a></strong> ·
+  <strong><a href="https://github.com/xrerobus/zapret2-tailscale/releases/latest">Скачать для Windows</a></strong> ·
   <a href="#первый-запуск">Первый запуск</a> ·
-  <a href="https://t.me/zapret2_gui">Telegram</a> ·
+  <a href="docs/TAILSCALE.md">Tailscale</a> ·
   <a href="README_EN.md">English</a>
 </p>
 
@@ -41,7 +47,7 @@
 
 ## Первый запуск
 
-Для первого запуска скачай [стабильную версию 1.7.0](https://github.com/mqclass/zapret2-gui/releases/tag/v1.7.0). Нужна **Windows 10 или 11, x64**.
+Для первого запуска скачай [стабильную версию 1.7.0](https://github.com/xrerobus/zapret2-tailscale/releases/tag/v1.7.0). Нужна **Windows 10 или 11, x64**.
 
 1. На странице релиза в разделе **Assets** скачай установщик `zapret2-v1.7.0-windows-x64-setup.exe` или архив `zapret2-v1.7.0-windows-x64.zip`. Архивы **Source code** содержат исходники, для запуска они не нужны.
 2. Запусти установщик и подтверди запрос Windows, либо распакуй архив целиком в отдельную папку и открой `zapret2.exe`. Для сетевого драйвера WinDivert нужны права администратора.
@@ -50,7 +56,7 @@
 
 **Остановить обход** можно той же круглой кнопкой. Крестик прячет окно в трей, программа продолжает работать. Чтобы выйти полностью, щёлкни правой кнопкой по значку рядом с часами и выбери **«Выход из программы»**.
 
-> Скачивай официальные сборки с [GitHub Releases](https://github.com/mqclass/zapret2-gui/releases). Зеркал на файлообменниках у проекта нет. Новости я публикую в канале [«Незапретка»](https://t.me/zapret2_gui).
+> Скачивай сборки форка с [GitHub Releases](https://github.com/xrerobus/zapret2-tailscale/releases). Установщик форка при необходимости тихо ставит официальный Tailscale, а сведения о лицензиях и товарных знаках собраны в [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).
 
 ## Если не работает
 
@@ -62,7 +68,7 @@
 | Вчера всё работало, сегодня перестало | Повтори проверку в той же сети. Запусти автоподбор и сравни результат до и после смены пресета. |
 | Не вижу отдельной вкладки Telegram | В 1.7.0 открой **Telegram** или нажми `Ctrl+4`. |
 
-Если проблема повторяется, [создай обращение](https://github.com/mqclass/zapret2-gui/issues/new/choose). Укажи версии программы и Windows, провайдера, название встроенного пресета и результат повторной проверки после перезапуска. По описанию «YouTube показывает превью, ролик запускается, после перемотки загрузка останавливается» мне гораздо проще разобраться, чем по «ничего не работает».
+Если проблема повторяется, [создай обращение в форке](https://github.com/xrerobus/zapret2-tailscale/issues/new/choose). Ошибки оригинального проекта сообщай [в upstream](https://github.com/mqclass/zapret2-gui/issues/new/choose). Укажи версии программы и Windows, провайдера, название встроенного пресета и результат повторной проверки после перезапуска. По описанию «YouTube показывает превью, ролик запускается, после перемотки загрузка останавливается» мне гораздо проще разобраться, чем по «ничего не работает».
 
 Раскрой карточку сервиса и нажми **«Подготовить отзыв»**. Добавь результат своей ручной проверки, прочитай текст и скопируй его в обращение. Программа не отправляет отзыв автоматически. В шаблон не попадают IP-адреса, названия личных конфигов и журнал. Полный журнал, ключи и ссылки на прокси, пожалуйста, не публикуй.
 
@@ -116,7 +122,7 @@
   <img src="assets/themes.png" width="820" alt="Темы — Рассвет, Сумерки, Сияние, Глубина, Сакура, Графит, Дымка и День" />
 </p>
 
-Скачивай официальные сборки со страницы [GitHub Releases](https://github.com/mqclass/zapret2-gui/releases). Перед установкой новой версии выйди из программы через трей. Если заметишь ошибку, [напиши о ней в Issues](https://github.com/mqclass/zapret2-gui/issues/new/choose).
+Скачивай сборки форка со страницы [GitHub Releases](https://github.com/xrerobus/zapret2-tailscale/releases). Перед установкой новой версии выйди из программы через трей. Если заметишь ошибку, [напиши о ней в Issues форка](https://github.com/xrerobus/zapret2-tailscale/issues/new/choose).
 
 ## Другие платформы
 
@@ -129,7 +135,7 @@
 <details>
 <summary><strong>Установка и удаление тестовой сборки macOS</strong></summary>
 
-В [macOS Build](https://github.com/mqclass/zapret2-gui/actions/workflows/macos.yml) выбирай доступную сборку `arm64` для Apple Silicon или `x86_64` для Intel. Из `.dmg` перенеси `zapret2.app` в «Программы». Открой приложение и нажми **«Установить помощник»**. После подтверждения в системном Установщике выбери профиль и нажми **«Запустить»**.
+В [macOS Build](https://github.com/xrerobus/zapret2-tailscale/actions/workflows/macos.yml) выбирай доступную сборку `arm64` для Apple Silicon или `x86_64` для Intel. Из `.dmg` перенеси `zapret2.app` в «Программы». Открой приложение и нажми **«Установить помощник»**. После подтверждения в системном Установщике выбери профиль и нажми **«Запустить»**.
 
 Закрытие окна скрывает его в строке меню. Автозапуск открывает интерфейс, обработку трафика нужно включать отдельно.
 
@@ -149,8 +155,8 @@
 Для демо нужны Git и Node.js 22 LTS с npm. В браузере используются тестовые данные, сетевые настройки компьютера не меняются.
 
 ```powershell
-git clone --branch dev https://github.com/mqclass/zapret2-gui.git
-cd zapret2-gui
+git clone https://github.com/xrerobus/zapret2-tailscale.git
+cd zapret2-tailscale
 npm ci
 npm run demo
 ```
@@ -167,18 +173,18 @@ cargo build --release --locked --manifest-path src-tauri/Cargo.toml --bin zapret
 cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Сборка интерфейса попадает в `dist/`, демо в `dist-demo/`. Исполняемые файлы находятся в `src-tauri/target/release/`. При [упаковке Windows](https://github.com/mqclass/zapret2-gui/blob/dev/.github/workflows/build.yml) `zapret2-supervisor.exe` получает имя `zapret2.exe`. Для работы нужны также файлы движка, списки и сопутствующие компоненты.
+Сборка интерфейса попадает в `dist/`, демо в `dist-demo/`. Исполняемые файлы находятся в `src-tauri/target/release/`. При [упаковке Windows](https://github.com/xrerobus/zapret2-tailscale/blob/main/.github/workflows/build.yml) `zapret2-supervisor.exe` получает имя `zapret2.exe`. Для работы нужны также файлы движка, списки и сопутствующие компоненты.
 
-Для чистой сборки [скрипт подготовки](https://github.com/mqclass/zapret2-gui/blob/dev/scripts/setup_binaries.ps1) проверяет SHA-256 скачанных архивов [zapret2 v1.0.9](https://github.com/bol-van/zapret2/releases/tag/v1.0.9) и [Flowseal 1.10.4](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/1.10.4). Для разделения по приложениям используется [форк zapret2](https://github.com/mqclass/zapret2). Уже установленные локальные бинарники скрипт автоматически не обновляет.
+Для чистой сборки [скрипт подготовки](https://github.com/xrerobus/zapret2-tailscale/blob/main/scripts/setup_binaries.ps1) проверяет SHA-256 скачанных архивов [zapret2 v1.0.9](https://github.com/bol-van/zapret2/releases/tag/v1.0.9) и [Flowseal 1.10.4](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/1.10.4). Для разделения по приложениям используется [форк zapret2](https://github.com/mqclass/zapret2). Уже установленные локальные бинарники скрипт автоматически не обновляет.
 
 </details>
 
-## Помочь проекту
+## Оригинальный проект и форк
 
-Я разрабатываю zapret2-gui один, в свободное время. Особенно полезны отчёты о том, что изменилось после обновления на той же сети. [Сообщить об ошибке](https://github.com/mqclass/zapret2-gui/issues/new/choose) · [Предложить идею](https://github.com/mqclass/zapret2-gui/discussions/categories/ideas)
+Оригинальный zapret2-gui разрабатывает [mqclass](https://github.com/mqclass/zapret2-gui). Форк [xrerobus/zapret2-tailscale](https://github.com/xrerobus/zapret2-tailscale) добавляет Tailscale и обновляется из собственных релизов; он не связан с upstream и не одобрен им. Ошибки форка сообщай в [Issues форка](https://github.com/xrerobus/zapret2-tailscale/issues), ошибки оригинального проекта — [в upstream](https://github.com/mqclass/zapret2-gui/issues/new/choose).
 
-Все функции бесплатны и останутся бесплатными. Если хочешь [поддержать проект](SUPPORT.md), твой вклад поможет оплачивать тестирование, серверы и разработку.
+Все функции бесплатны и останутся бесплатными. Добровольные [пожертвования](SUPPORT.md) идут мейнтейнеру upstream и помогают оплачивать тестирование, серверы и разработку оригинального проекта.
 
-Спасибо [bol-van](https://github.com/bol-van/zapret2) за движок, [Flowseal](https://github.com/Flowseal/zapret-discord-youtube) и [kinlay0](https://github.com/kinlay0/zapret2-discord-youtube-strats) за стратегии и списки, [valnesfjord](https://github.com/valnesfjord/tg-ws-proxy-rs) за мост Telegram и [medvedeff-true](https://github.com/medvedeff-true/Zapret-Gui) за идеи интерфейса.
+Спасибо [bol-van](https://github.com/bol-van/zapret2) за движок, [Flowseal](https://github.com/Flowseal/zapret-discord-youtube) и [kinlay0](https://github.com/kinlay0/zapret2-discord-youtube-strats) за стратегии и списки, [valnesfjord](https://github.com/valnesfjord/tg-ws-proxy-rs) за мост Telegram, [medvedeff-true](https://github.com/medvedeff-true/Zapret-Gui) за идеи интерфейса и [Tailscale Inc.](https://tailscale.com/) за официальный клиент Tailscale.
 
-[Лицензия MIT](LICENSE) · [Сторонние компоненты и лицензии](docs/THIRD_PARTY_NOTICES.md)
+[Лицензия MIT](LICENSE) · [Сторонние компоненты, лицензии и товарные знаки](docs/THIRD_PARTY_NOTICES.md) · [Лицензия и патенты Tailscale](licenses/Tailscale-LICENSE.txt)
