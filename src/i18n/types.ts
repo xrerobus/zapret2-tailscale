@@ -1062,6 +1062,11 @@ export interface Translations {
     openAuthUrl: string;
     authUrlHint: string;
     loginOpened: string;
+    authKeyTitle: string;
+    authKeyHint: string;
+    authKeyPlaceholder: string;
+    authKeyLogin: string;
+    authKeyRequired: string;
     working: string;
     connected: string;
     disconnected: string;

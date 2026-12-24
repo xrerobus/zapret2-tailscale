@@ -172,6 +172,12 @@ pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(),
         .map_err(|e| format!("Не удалось открыть браузер: {e}"))
 }
 
+/// Logs in with a Tailscale auth key generated in the admin console.
+#[tauri::command]
+pub async fn tailscale_login_with_key(key: String) -> Result<(), String> {
+    crate::tailscale::cli::up_with_auth_key(&key).await
+}
+
 /// Combined system status response for frontend initial render and heartbeat.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SystemStatusResponse {

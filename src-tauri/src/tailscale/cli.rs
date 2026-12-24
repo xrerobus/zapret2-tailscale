@@ -450,6 +450,101 @@ pub async fn set_self_update_flags() -> Result<(), String> {
         .map_err(|e| e.message)
 }
 
+pub fn validate_auth_key(key: &str) -> Result<String, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Введите ключ авторизации Tailscale".to_string());
+    }
+    if key.len() > 4096 || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Недопустимый ключ авторизации Tailscale".to_string());
+    }
+    Ok(key.to_string())
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[redacted]")
+    }
+}
+
+struct TempKeyFile(PathBuf);
+
+impl Drop for TempKeyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Logs in with a Tailscale auth key. The key is passed through a private
+/// temp file (the CLI has no env key support on Windows) and removed on exit.
+pub async fn up_with_auth_key(key: &str) -> Result<(), String> {
+    let key = validate_auth_key(key)?;
+    let exe = tailscale_exe();
+    if !is_installed() {
+        return Err(format!("Tailscale CLI не найден: {}", exe.display()));
+    }
+    if let Ok(status) = status_json().await {
+        if status.backend_state == "Running" {
+            return Ok(());
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!(
+        "zapret2-tailscale-key-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("Не удалось создать временный файл для ключа: {e}"))?;
+    std::io::Write::write_all(&mut file, key.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            format!("Не удалось записать ключ во временный файл: {e}")
+        })?;
+    drop(file);
+    let _cleanup = TempKeyFile(path.clone());
+    let file_arg = format!("--auth-key=file:{}", path.display());
+    let mut cmd = Command::new(&exe);
+    cmd.args(["up", file_arg.as_str(), "--timeout=25s"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить tailscale up: {e}"))?;
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .map_err(|_| "tailscale up не ответил вовремя".to_string())?
+        .map_err(|e| format!("Ошибка запуска tailscale up: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    if let Ok(status) = status_json().await {
+        if status.backend_state == "Running" {
+            return Ok(());
+        }
+    }
+    let stdout = redact_secret(&String::from_utf8_lossy(&output.stdout), &key);
+    let stderr = redact_secret(&String::from_utf8_lossy(&output.stderr), &key);
+    Err(format!(
+        "tailscale up завершился с ошибкой: {}",
+        cli_diagnostic(&stderr, &stdout)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +610,21 @@ mod tests {
         assert!(validate_external_url("http://login.tailscale.com/a/abc").is_err());
         assert!(validate_external_url("https://login.tailscale.com.evil.test/").is_err());
         assert!(validate_external_url("https://login.tailscale.com/a/abc\ncalc").is_err());
+    }
+
+    #[test]
+    fn auth_key_is_trimmed_and_diagnostics_are_redacted() {
+        assert_eq!(
+            validate_auth_key("  tskey-auth-abc123  ").unwrap(),
+            "tskey-auth-abc123"
+        );
+        assert!(validate_auth_key("   ").is_err());
+        assert!(validate_auth_key("tskey-auth-abc\n--reset").is_err());
+        assert!(validate_auth_key(&"a".repeat(4097)).is_err());
+        let key = "tskey-auth-abc123";
+        assert_eq!(
+            redact_secret("invalid key tskey-auth-abc123 rejected", key),
+            "invalid key [redacted] rejected"
+        );
     }
 }

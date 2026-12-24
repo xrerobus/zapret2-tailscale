@@ -6,6 +6,7 @@ import {
   Check,
   ExternalLink,
   Globe2,
+  KeyRound,
   Loader2,
   LogOut,
   Power,
@@ -174,6 +175,7 @@ export const TailscaleView: React.FC = () => {
   const [update, setUpdate] = useState<TailscaleUpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [authKey, setAuthKey] = useState("");
 
   const mounted = useRef(true);
   const busyRef = useRef(false);
@@ -316,6 +318,23 @@ export const TailscaleView: React.FC = () => {
       }
     });
   }, [runAction, ts.loginOpened, ts.connected, ts.title]);
+
+  const handleLoginWithKey = useCallback(() => {
+    const key = authKey.trim();
+    if (!key) {
+      fail(ts.authKeyRequired);
+      return;
+    }
+    void runAction(
+      "login-key",
+      async () => {
+        await invoke("tailscale_login_with_key", { key });
+        if (mounted.current) setAuthKey("");
+      },
+      ts.connected,
+      ts.actionDoneTitle
+    );
+  }, [authKey, fail, runAction, ts.actionDoneTitle, ts.authKeyRequired, ts.connected]);
 
   const handleDisconnect = useCallback(() => {
     void runAction("disconnect", async () => {
@@ -598,6 +617,41 @@ export const TailscaleView: React.FC = () => {
               </button>
               {busy && <span className="text-xs text-ink4">{ts.working}</span>}
             </div>
+
+            {!running && status.installed && (
+              <div className="rounded-panel border border-line bg-app p-3 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-ink">
+                  <KeyRound className="h-4 w-4 text-accent" />
+                  {ts.authKeyTitle}
+                </div>
+                <p className="text-[11px] leading-relaxed text-ink4">{ts.authKeyHint}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="password"
+                    className="min-w-0 flex-1 rounded-panel border border-line bg-surface px-3 py-1.5 font-mono text-xs text-ink outline-none focus:border-accent"
+                    placeholder={ts.authKeyPlaceholder}
+                    aria-label={ts.authKeyTitle}
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={authKey}
+                    disabled={busy !== null}
+                    onChange={(e) => setAuthKey(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleLoginWithKey();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="t-btn t-btn-primary"
+                    disabled={busy !== null || !authKey.trim()}
+                    onClick={handleLoginWithKey}
+                  >
+                    {busy === "login-key" ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                    {ts.authKeyLogin}
+                  </button>
+                </div>
+              </div>
+            )}
           </>
         )}
       </Section>
