@@ -87,13 +87,11 @@ pub async fn tailscale_apply_prefs(
 
 /// Pauses the bypass first (when it is running), then switches the exit node.
 /// If the CLI call fails, the pause is rolled back and the same preset resumes.
-#[tauri::command]
-pub async fn tailscale_set_exit_node(
-    state: State<'_, AppState>,
+pub async fn apply_exit_node(
+    backend: &crate::svc_client::SupervisorBackend,
     target: Option<String>,
 ) -> Result<(), String> {
     if let Some(ref node) = target {
-        let backend = state.backend.read().clone();
         backend.pause_for_exit_node().await?;
         if let Err(e) = crate::tailscale::cli::set_exit_node(Some(node)).await {
             let _ = backend.cancel_exit_node_pause().await;
@@ -105,6 +103,15 @@ pub async fn tailscale_set_exit_node(
         // resumes a bypass it paused automatically.
         crate::tailscale::cli::set_exit_node(None).await
     }
+}
+
+#[tauri::command]
+pub async fn tailscale_set_exit_node(
+    state: State<'_, AppState>,
+    target: Option<String>,
+) -> Result<(), String> {
+    let backend = state.backend.read().clone();
+    apply_exit_node(&backend, target).await
 }
 
 #[tauri::command]

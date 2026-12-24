@@ -10,7 +10,7 @@ mod platform;
 mod tailscale;
 
 use std::sync::Arc;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Listener, Manager};
 use tauri_plugin_dialog::DialogExt;
@@ -19,6 +19,125 @@ use commands::AppState;
 use commands::CachedBinaries;
 use engine::supervisor::Supervisor;
 use crate::platform::privileges::{ensure_elevated, is_elevated};
+
+const EXIT_NODE_PREFIX: &str = "exitnode:";
+const EXIT_NODE_NONE_ID: &str = "exitnode:none";
+
+/// One row of the tray "Exit-node" submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExitNodeOption {
+    /// Menu id: `exitnode:none` or `exitnode:<node id>`.
+    id: String,
+    label: String,
+    checked: bool,
+    enabled: bool,
+}
+
+fn exit_node_options(status: Option<&crate::tailscale::types::RawStatus>) -> Vec<ExitNodeOption> {
+    let active_id = status
+        .and_then(|s| s.exit_node_status.as_ref())
+        .map(|e| e.id.clone())
+        .filter(|id| !id.is_empty());
+    let active_ips: Vec<String> = status
+        .and_then(|s| s.exit_node_status.as_ref())
+        .map(|e| e.tailscale_ips.clone())
+        .unwrap_or_default();
+    let mut options = vec![ExitNodeOption {
+        id: EXIT_NODE_NONE_ID.to_string(),
+        label: "Без exit-node".to_string(),
+        checked: active_id.is_none(),
+        // The CLI can only switch an exit node while the backend is connected.
+        enabled: status.is_some_and(|s| s.backend_state == "Running"),
+    }];
+    let Some(status) = status else {
+        return options;
+    };
+    for peer in status.peers().into_iter().filter(|p| p.exit_node_option) {
+        let checked = active_id.as_deref() == Some(peer.id.as_str())
+            || peer
+                .tailscale_ips
+                .iter()
+                .any(|ip| active_ips.iter().any(|a| a.split('/').next() == Some(ip.as_str())));
+        let mut label = if peer.host_name.is_empty() {
+            peer.dns_name.trim_end_matches('.').to_string()
+        } else {
+            peer.host_name.clone()
+        };
+        if peer.online == Some(false) {
+            label.push_str(" (не в сети)");
+        }
+        options.push(ExitNodeOption {
+            id: format!("{EXIT_NODE_PREFIX}{}", peer.id),
+            label,
+            checked,
+            enabled: true,
+        });
+    }
+    options
+}
+
+/// Changes to the submenu alone force a rebuild; the pause flag affects the
+/// "Включить обход" label.
+fn exit_menu_key(options: &[ExitNodeOption], paused: bool) -> String {
+    let mut key = String::from(if paused { "paused|" } else { "active|" });
+    for o in options {
+        key.push_str(&o.id);
+        key.push('=');
+        key.push_str(if o.checked { "1" } else { "0" });
+        key.push_str(&o.label);
+        key.push(';');
+    }
+    key
+}
+
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+    paused: bool,
+    options: &[ExitNodeOption],
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let toggle_item = MenuItem::with_id(app, "toggle", "Открыть окно zapret2", true, None::<&str>)?;
+    let start_item = MenuItem::with_id(
+        app,
+        "start",
+        if paused {
+            "Включить обход (пауза: exit-node Tailscale)"
+        } else {
+            "Включить обход"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let stop_item = MenuItem::with_id(app, "stop", "Выключить обход", true, None::<&str>)?;
+    let exit_items: Vec<CheckMenuItem<tauri::Wry>> = options
+        .iter()
+        .map(|o| {
+            CheckMenuItem::with_id(
+                app,
+                o.id.as_str(),
+                o.label.as_str(),
+                o.enabled,
+                o.checked,
+                None::<&str>,
+            )
+        })
+        .collect::<tauri::Result<_>>()?;
+    let exit_refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = exit_items
+        .iter()
+        .map(|i| i as &dyn tauri::menu::IsMenuItem<tauri::Wry>)
+        .collect();
+    let exit_submenu = Submenu::with_items(app, "Exit-node", true, &exit_refs)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Выход из программы", true, None::<&str>)?;
+    Menu::with_items(
+        app,
+        &[
+            &toggle_item,
+            &start_item,
+            &stop_item,
+            &exit_submenu,
+            &quit_item,
+        ],
+    )
+}
 
 /// Extra Chromium flags for the main window, mirroring the old
 /// tauri.conf.json value (the window is built in code now, issue #8).
@@ -340,21 +459,7 @@ async fn main() {
             }
 
             // Build System Tray Menu
-            let toggle_item = MenuItem::with_id(app, "toggle", "Открыть окно zapret2", true, None::<&str>)?;
-            let start_item = MenuItem::with_id(app, "start", "Включить обход", true, None::<&str>)?;
-            let start_item_for_tray = start_item.clone();
-            let stop_item = MenuItem::with_id(app, "stop", "Выключить обход", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Выход из программы", true, None::<&str>)?;
-
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &toggle_item,
-                    &start_item,
-                    &stop_item,
-                    &quit_item,
-                ],
-            )?;
+            let tray_menu = build_tray_menu(app.handle(), false, &exit_node_options(None))?;
 
             let icon = match app.default_window_icon().cloned() {
                 Some(i) => i,
@@ -367,7 +472,8 @@ async fn main() {
                 .tooltip("zapret2")
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app_h, event| {
-                    match event.id.as_ref() {
+                    let id = event.id.as_ref();
+                    match id {
                         "toggle" => {
                             if let Some(window) = app_h.get_webview_window("main") {
                                 gui_instance::toggle(&window);
@@ -406,6 +512,25 @@ async fn main() {
                                 }
                             });
                         }
+                        _ if id.starts_with(EXIT_NODE_PREFIX) => {
+                            let node = id
+                                .strip_prefix(EXIT_NODE_PREFIX)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string());
+                            let h = app_h.clone();
+                            tokio::spawn(async move {
+                                let backend = h.state::<AppState>().backend.read().clone();
+                                if let Err(e) = commands::apply_exit_node(&backend, node).await {
+                                    eprintln!("Exit node switch failed: {e}");
+                                    h.dialog()
+                                        .message(format!(
+                                            "Не удалось переключить exit-node Tailscale.\n\n{e}"
+                                        ))
+                                        .title("Exit-node")
+                                        .show(|_| {});
+                                }
+                            });
+                        }
                         _ => {}
                     }
                 })
@@ -430,31 +555,39 @@ async fn main() {
                 })
                 .build(app)?;
 
-            // Tray indicator so the exit-node pause is visible with the window closed.
+            // Tray indicator so the exit-node pause is visible with the window closed,
+            // and the Exit-node submenu follows Tailscale peers / selection.
             let _tray = tray.clone();
             let guard_tray = tray;
-            let guard_start_item = start_item_for_tray;
             let guard_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_label: Option<String> = None;
+                let mut paused_state: Option<bool> = None;
+                let mut exit_state: Option<String> = None;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     let backend = guard_app.state::<AppState>().backend.read().clone();
                     let (status, _) = backend.status_with_freshness().await;
                     let paused = status.exit_guard.paused || status.exit_guard.resume_pending;
-                    let label = if paused {
-                        "Включить обход (пауза: exit-node Tailscale)"
-                    } else {
-                        "Включить обход"
-                    };
-                    if last_label.as_deref() != Some(label) {
-                        let _ = guard_start_item.set_text(label);
+                    if paused_state != Some(paused) {
                         let _ = guard_tray.set_tooltip(Some(if paused {
                             "zapret2 — пауза: активен exit-node Tailscale"
                         } else {
                             "zapret2"
                         }));
-                        last_label = Some(label.to_string());
+                        paused_state = Some(paused);
+                    }
+                    let raw = if crate::tailscale::cli::is_installed() {
+                        crate::tailscale::cli::status_json().await.ok()
+                    } else {
+                        None
+                    };
+                    let options = exit_node_options(raw.as_ref());
+                    let key = exit_menu_key(&options, paused);
+                    if exit_state.as_deref() != Some(key.as_str()) {
+                        if let Ok(menu) = build_tray_menu(&guard_app, paused, &options) {
+                            let _ = guard_tray.set_menu(Some(menu));
+                            exit_state = Some(key);
+                        }
                     }
                 }
             });
@@ -582,4 +715,53 @@ async fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Error while running zapret2 Tauri supervisor application");
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+    use crate::tailscale::types::RawStatus;
+
+    fn status(json: &str) -> RawStatus {
+        serde_json::from_str(json).expect("status json")
+    }
+
+    const PEERS: &str = r#"{
+        "BackendState": "Running",
+        "Peer": {
+            "a": {"ID": "node-b", "HostName": "ru", "DNSName": "ru.tail.ts.net.", "TailscaleIPs": ["100.90.141.64"], "Online": true, "ExitNodeOption": true},
+            "b": {"ID": "node-a", "HostName": "fn", "DNSName": "fn.tail.ts.net.", "TailscaleIPs": ["100.108.42.45"], "Online": false, "ExitNodeOption": true},
+            "c": {"ID": "node-c", "HostName": "laptop", "DNSName": "laptop.tail.ts.net.", "TailscaleIPs": ["100.1.1.1"], "Online": true, "ExitNodeOption": false}
+        }
+    }"#;
+
+    #[test]
+    fn tray_exit_options_lists_active_and_marks_selection() {
+        let options = exit_node_options(None);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].id, "exitnode:none");
+        assert!(options[0].checked && !options[0].enabled);
+        let stopped = status(r#"{"BackendState":"NeedsLogin"}"#);
+        assert!(!exit_node_options(Some(&stopped))[0].enabled);
+
+        let raw = status(PEERS);
+        let options = exit_node_options(Some(&raw));
+        assert!(options.iter().all(|o| o.enabled));
+        assert_eq!(
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            vec!["exitnode:none", "exitnode:node-a", "exitnode:node-b"]
+        );
+        assert_eq!(options[1].label, "fn (не в сети)");
+        assert!(options[0].checked && !options[1].checked && !options[2].checked);
+
+        let active = status(
+            r#"{"BackendState":"Running","ExitNodeStatus":{"ID":"node-b","Online":true,"TailscaleIPs":["100.90.141.64/32"]},"Peer":{
+                "a": {"ID": "node-b", "HostName": "ru", "DNSName": "ru.tail.ts.net.", "TailscaleIPs": ["100.90.141.64"], "Online": true, "ExitNodeOption": true}
+            }}"#,
+        );
+        let options = exit_node_options(Some(&active));
+        assert!(!options[0].checked);
+        assert!(options[1].checked);
+        assert_ne!(exit_menu_key(&options, false), exit_menu_key(&options, true));
+    }
 }

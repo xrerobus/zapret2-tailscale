@@ -27,7 +27,7 @@
 <p align="center">
   <img src="assets/screenshot-en.png" width="900" alt="Home in the Dawn theme with a sun-shaped start button, service shortcuts and response times" />
   <br />
-  <sub>Version 1.7.0 · Dawn theme · Simulated connection data</sub>
+  <sub>Version 1.7.1 · Dawn theme · Simulated connection data</sub>
 </p>
 
 I wanted zapret2-gui to be easy to use from the first launch. Choose a service on the home screen and press the start button. The app loads a preset for that service.
@@ -44,12 +44,13 @@ The [zapret2](https://github.com/bol-van/zapret2) engine runs on your computer. 
 - **Strategy watchdog.** Checks the connection periodically and can run automatic selection and switch presets when quality drops.
 - **Diagnostics.** Check response times and view logs. You can also prepare a test report in the app.
 - **Themes and languages.** Eight themes are included. The interface supports English, Russian and Ukrainian.
+- **Tailscale.** A tab for the official client: status, connect/disconnect, exit-node picker, preferences, manual and automatic updates, sign-in by browser link or auth key. While an exit node is active, the bypass pauses automatically and resumes the same preset when the exit node is turned off. You can also switch the exit node from the tray icon menu.
 
 ## First launch
 
-Download [stable release 1.7.0](https://github.com/xrerobus/zapret2-tailscale/releases/tag/v1.7.0) for **Windows 10 or 11, x64**.
+Download [stable release 1.7.1](https://github.com/xrerobus/zapret2-tailscale/releases/tag/v1.7.1) for **Windows 10 or 11, x64**.
 
-1. Under **Assets**, download `zapret2-v1.7.0-windows-x64-setup.exe` or `zapret2-v1.7.0-windows-x64.zip`. Skip the **Source code** archives.
+1. Under **Assets**, download `zapret2-v1.7.1-windows-x64-setup.exe` or `zapret2-v1.7.1-windows-x64.zip`. Skip the **Source code** archives.
 2. Run the installer and approve the Windows prompt, or extract the archive into its own folder and run `zapret2.exe`. The WinDivert network driver requires administrator privileges.
 3. On **Home**, choose **YouTube**, **Discord & games** or **Everything at once**. If you already have a preset selected, press the round start button.
 4. Click **Check now**, then try the feature you need. Play a YouTube video and skip ahead, or join a Discord voice channel and check that you can hear each other.
@@ -105,6 +106,16 @@ To connect a phone, enable LAN access and scan the QR code. The phone needs netw
 In **1.7.0**, you can add up to eight of your own Workers compatible with tg-ws-proxy. Stop the bridge and enter one domain per line without a path or port. Select a media route, click **Save routes** and restart the bridge. Direct mode ignores saved Workers.
 
 </details>
+
+## What's new in 1.7.1
+
+The first fork build with the official Tailscale client integrated.
+
+- **Tailscale tab.** Status, connect/disconnect, exit-node picker, client preferences, sign-in via a browser link or an auth key. Sign-in persists across restarts via unattended mode. The app downloads and silently installs the official Tailscale MSI after verifying the publisher signature; Tailscale's own auto-update is turned off so the app controls updates.
+- **Automatic pause while an exit node is active.** When a Tailscale exit node is enabled, the bypass pauses; when it is turned off, the same preset resumes. The pause survives restarts, and status-fetch errors never change it.
+- **Exit-node in the tray.** The tray icon menu now has an **Exit-node** submenu: "No exit node" plus the peers that can act as exit nodes. Picking a node pauses the bypass first and then switches Tailscale; on failure the pause is rolled back and the preset resumes. Offline peers are marked "(offline)".
+- **Installer.** If Tailscale is missing or outdated, the fork installer installs the official MSI. Uninstalling the app never removes Tailscale or changes your tailnet.
+- **The service updates with the app.** On launch of a newer version, a stale `zapret2-svc.exe` is restarted automatically and restores the running preset.
 
 ## What's new in 1.7.0
 

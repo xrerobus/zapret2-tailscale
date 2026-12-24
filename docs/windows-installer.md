@@ -1,7 +1,7 @@
 # Windows installer
 
 The Windows workflow builds an Inno Setup installer alongside the portable
-package for stable releases. The `v1.7.0` release includes both the installer
+package for stable releases. The `v1.7.1` release includes both the installer
 and the portable ZIP.
 
 The installer uses the same `release-pkg` directory as the portable archive. It

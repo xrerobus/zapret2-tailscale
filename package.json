@@ -1,7 +1,7 @@
 {
   "name": "zapret2-gui",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Fork of mqclass/zapret2-gui with the official Tailscale client integrated",
   "license": "MIT",
   "author": "xrerobus",

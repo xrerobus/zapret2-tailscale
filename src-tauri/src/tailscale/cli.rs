@@ -207,10 +207,27 @@ pub fn validate_routes(raw: &str) -> Result<String, String> {
     Ok(routes.join(","))
 }
 
+/// Resolves an exit-node argument for `tailscale set --exit-node`: the CLI
+/// takes an IP or peer hostname, while the UI and tray pass the node ID.
+pub fn resolve_exit_node_arg(value: &str, peers: &[super::types::RawNode]) -> String {
+    peers
+        .iter()
+        .find(|p| p.id == value)
+        .and_then(|p| p.tailscale_ips.first().cloned())
+        .unwrap_or_else(|| value.to_string())
+}
+
 pub async fn set_exit_node(target: Option<&str>) -> Result<(), String> {
     let value = match target {
         Some(t) => non_empty_arg(t, "exit-node")?,
         None => String::new(),
+    };
+    let value = if value.is_empty() {
+        value
+    } else if let Ok(status) = status_json().await {
+        resolve_exit_node_arg(&value, &status.peers())
+    } else {
+        value
     };
     run_cli(
         &["set".into(), format!("--exit-node={value}")],
@@ -617,6 +634,20 @@ mod tests {
         assert!(validate_external_url("http://login.tailscale.com/a/abc").is_err());
         assert!(validate_external_url("https://login.tailscale.com.evil.test/").is_err());
         assert!(validate_external_url("https://login.tailscale.com/a/abc\ncalc").is_err());
+    }
+
+    #[test]
+    fn exit_node_id_resolves_to_peer_ip() {
+        let raw: crate::tailscale::types::RawStatus = serde_json::from_str(
+            r#"{"BackendState":"Running","Peer":{
+                "a":{"ID":"node-b","HostName":"ru","DNSName":"ru.tail.ts.net.","TailscaleIPs":["100.90.141.64"],"Online":true,"ExitNodeOption":true}
+            }}"#,
+        )
+        .unwrap();
+        let peers = raw.peers();
+        assert_eq!(resolve_exit_node_arg("node-b", &peers), "100.90.141.64");
+        assert_eq!(resolve_exit_node_arg("100.5.5.5", &peers), "100.5.5.5");
+        assert_eq!(resolve_exit_node_arg("fn.tail.ts.net", &peers), "fn.tail.ts.net");
     }
 
     #[test]
