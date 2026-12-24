@@ -470,6 +470,7 @@ async fn main() {
             commands::tailscale_apply_prefs,
             commands::tailscale_set_exit_node,
             commands::open_tailscale_client,
+            commands::open_external_url,
     commands::get_tailscale_update_status,
     commands::set_tailscale_auto_update,
     commands::check_tailscale_update,

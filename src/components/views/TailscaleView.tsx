@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -303,21 +302,20 @@ export const TailscaleView: React.FC = () => {
   // ---- Status actions ----
 
   const handleConnect = useCallback(() => {
-    void runAction(
-      "connect",
-      async () => {
-        const res = await invoke<{ auth_url: string | null }>("tailscale_up");
-        if (res.auth_url) {
-          try {
-            await openUrl(res.auth_url);
-          } catch {
-            /* browser opening is best-effort */
-          }
+    void runAction("connect", async () => {
+      const res = await invoke<{ auth_url: string | null }>("tailscale_up");
+      if (res.auth_url) {
+        await invoke("open_external_url", { url: res.auth_url });
+        if (mounted.current) {
+          setNote(ts.loginOpened);
+          void notifyUser(ts.title, ts.loginOpened);
         }
-      },
-      ts.connected
-    );
-  }, [runAction, ts.connected]);
+      } else if (mounted.current) {
+        setNote(ts.connected);
+        void notifyUser(ts.title, ts.connected);
+      }
+    });
+  }, [runAction, ts.loginOpened, ts.connected, ts.title]);
 
   const handleDisconnect = useCallback(() => {
     void runAction("disconnect", async () => {
@@ -349,7 +347,7 @@ export const TailscaleView: React.FC = () => {
     const url = status?.auth_url;
     if (!url) return;
     try {
-      await openUrl(url);
+      await invoke("open_external_url", { url });
     } catch (e) {
       fail(e);
     }
@@ -365,7 +363,9 @@ export const TailscaleView: React.FC = () => {
 
   const handleOpenAdmin = useCallback(async () => {
     try {
-      await openUrl("https://login.tailscale.com/admin/machines");
+      await invoke("open_external_url", {
+        url: "https://login.tailscale.com/admin/machines",
+      });
     } catch (e) {
       fail(e);
     }

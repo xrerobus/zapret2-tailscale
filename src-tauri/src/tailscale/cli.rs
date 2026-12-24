@@ -235,42 +235,119 @@ pub async fn logout() -> Result<(), String> {
         .map_err(|e| e.message)
 }
 
-/// Starts `tailscale up` in the background and waits briefly for the status
-/// to expose an AuthURL, so the UI can open the browser without blocking.
+#[derive(Debug, Default, Deserialize)]
+struct UpOutput {
+    #[serde(rename = "AuthURL", default)]
+    auth_url: Option<String>,
+    #[serde(rename = "BackendState", default)]
+    backend_state: Option<String>,
+}
+
+fn parse_up_output(stdout: &str) -> UpOutput {
+    if let Ok(parsed) = serde_json::from_str::<UpOutput>(stdout) {
+        return parsed;
+    }
+    let (Some(start), Some(end)) = (stdout.find('{'), stdout.rfind('}')) else {
+        return UpOutput::default();
+    };
+    if start < end {
+        serde_json::from_str::<UpOutput>(&stdout[start..=end]).unwrap_or_default()
+    } else {
+        UpOutput::default()
+    }
+}
+
+fn auth_url_from_text(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|word| word.starts_with("https://login.tailscale.com/"))
+        .map(|word| word.trim_end_matches(['.', ',', ';', ')', '"', '\'']).to_string())
+}
+
+fn cli_diagnostic(stderr: &str, stdout: &str) -> String {
+    let text = if stderr.trim().is_empty() { stdout } else { stderr };
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = flat.chars().take(300).collect();
+    if short.is_empty() {
+        "нет вывода ошибки".to_string()
+    } else {
+        short
+    }
+}
+
+/// Runs a short interactive `tailscale up --json`, returning the fresh login
+/// URL. The CLI is allowed to time out waiting for browser auth; the daemon
+/// keeps the login URL valid and the UI polls the status afterwards.
 pub async fn up_and_get_auth_url() -> Result<Option<String>, String> {
     let exe = tailscale_exe();
     if !is_installed() {
         return Err(format!("Tailscale CLI не найден: {}", exe.display()));
     }
-    // Already authenticated: `tailscale up` applies prefs and returns fast.
+    if let Ok(status) = status_json().await {
+        if status.backend_state == "Running" {
+            return Ok(None);
+        }
+    }
     let mut cmd = Command::new(&exe);
-    cmd.arg("up")
+    cmd.args(["up", "--json", "--timeout=2s"])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(false);
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить tailscale up: {e}"))?;
-    for _ in 0..16 {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        if let Ok(status) = status_json().await {
-            if !status.auth_url.is_empty() {
-                return Ok(Some(status.auth_url));
-            }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить tailscale up: {e}"))?;
+    let output = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output())
+        .await
+        .map_err(|_| "tailscale up не ответил вовремя".to_string())?
+        .map_err(|e| format!("Ошибка запуска tailscale up: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed = parse_up_output(&stdout);
+    if let Some(url) = parsed.auth_url.filter(|u| !u.trim().is_empty()) {
+        return Ok(Some(url.trim().to_string()));
+    }
+    if let Some(url) = auth_url_from_text(&stdout).or_else(|| auth_url_from_text(&stderr)) {
+        return Ok(Some(url));
+    }
+    if parsed.backend_state.as_deref() == Some("Running") || output.status.success() {
+        return Ok(None);
+    }
+    if let Ok(status) = status_json().await {
+        if !status.auth_url.is_empty() {
+            return Ok(Some(status.auth_url));
         }
-        if let Ok(Some(exit)) = child.try_wait() {
-            if exit.success() {
-                return Ok(None);
-            }
-            return Err("tailscale up завершился с ошибкой (подробности в журнале Tailscale)".to_string());
+        if status.backend_state == "Running" {
+            return Ok(None);
         }
     }
-    // `up` keeps waiting for browser auth; leave it running and let the UI
-    // poll status for AuthURL.
-    Ok(status_json().await.ok().and_then(|s| (!s.auth_url.is_empty()).then_some(s.auth_url)))
+    Err(format!(
+        "tailscale up завершился с ошибкой: {}",
+        cli_diagnostic(&stderr, &stdout)
+    ))
+}
+
+/// Only official Tailscale pages and the project's own links may be opened
+/// from the Tailscale tab.
+pub fn validate_external_url(url: &str) -> Result<String, String> {
+    const ALLOWED: [&str; 5] = [
+        "https://login.tailscale.com/",
+        "https://controlplane.tailscale.com/",
+        "https://console.tailscale.com/",
+        "https://github.com/",
+        "https://one.one.one.one/",
+    ];
+    let url = url.trim();
+    if url.len() > 2048
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !ALLOWED.iter().any(|prefix| url.starts_with(prefix))
+    {
+        return Err("Недопустимый адрес для открытия в браузере".to_string());
+    }
+    Ok(url.to_string())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -412,5 +489,31 @@ mod tests {
         assert!(non_empty_arg("node\n--foo", "exit-node").is_err());
         assert!(non_empty_arg("node-1.tailnet.ts.net", "exit-node").is_ok());
         assert!(non_empty_arg("", "exit-node").is_err());
+    }
+
+    #[test]
+    fn up_output_extracts_fresh_auth_url() {
+        let json = r#"{
+            "AuthURL": "https://login.tailscale.com/a/abc123",
+            "BackendState": "NeedsLogin",
+            "QR": "ignored"
+        }"#;
+        let parsed = parse_up_output(json);
+        assert_eq!(parsed.backend_state.as_deref(), Some("NeedsLogin"));
+        assert_eq!(parsed.auth_url.as_deref(), Some("https://login.tailscale.com/a/abc123"));
+        assert_eq!(
+            auth_url_from_text("To authenticate, visit: https://login.tailscale.com/a/xyz.\n"),
+            Some("https://login.tailscale.com/a/xyz".to_string())
+        );
+    }
+
+    #[test]
+    fn external_url_allowlist_rejects_untrusted_targets() {
+        assert!(validate_external_url("https://login.tailscale.com/a/abc123").is_ok());
+        assert!(validate_external_url("https://login.tailscale.com/admin/machines").is_ok());
+        assert!(validate_external_url("https://github.com/xrerobus/zapret2-tailscale").is_ok());
+        assert!(validate_external_url("http://login.tailscale.com/a/abc").is_err());
+        assert!(validate_external_url("https://login.tailscale.com.evil.test/").is_err());
+        assert!(validate_external_url("https://login.tailscale.com/a/abc\ncalc").is_err());
     }
 }

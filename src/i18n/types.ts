@@ -1061,6 +1061,7 @@ export interface Translations {
     logoutConfirm: string;
     openAuthUrl: string;
     authUrlHint: string;
+    loginOpened: string;
     working: string;
     connected: string;
     disconnected: string;

@@ -160,6 +160,18 @@ pub async fn open_tailscale_client() -> Result<(), String> {
     }
 }
 
+/// Opens an allowlisted external page in the default browser without going
+/// through the webview opener scope; errors are returned to the UI instead of
+/// being silently swallowed.
+#[tauri::command]
+pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = crate::tailscale::cli::validate_external_url(&url)?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Не удалось открыть браузер: {e}"))
+}
+
 /// Combined system status response for frontend initial render and heartbeat.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SystemStatusResponse {
