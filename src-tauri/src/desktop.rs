@@ -286,8 +286,11 @@ async fn main() {
             let sink: Arc<dyn crate::engine::EventSink> =
                 Arc::new(crate::engine::TauriSink::new(handle.clone()));
             supervisor.set_event_sink(sink.clone());
-            // Daily Tailscale update check (respects the user's toggle and 24h interval).
+            // Tailscale managed settings + daily update check (24h interval).
             tauri::async_runtime::spawn(async {
+                if crate::tailscale::cli::is_installed() {
+                    let _ = crate::tailscale::cli::set_self_update_flags().await;
+                }
                 crate::tailscale::update::auto_check_if_due().await;
             });
             tgproxy.set_event_sink(sink);

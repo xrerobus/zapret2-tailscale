@@ -235,34 +235,6 @@ pub async fn logout() -> Result<(), String> {
         .map_err(|e| e.message)
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct UpOutput {
-    #[serde(rename = "AuthURL", default)]
-    auth_url: Option<String>,
-    #[serde(rename = "BackendState", default)]
-    backend_state: Option<String>,
-}
-
-fn parse_up_output(stdout: &str) -> UpOutput {
-    if let Ok(parsed) = serde_json::from_str::<UpOutput>(stdout) {
-        return parsed;
-    }
-    let (Some(start), Some(end)) = (stdout.find('{'), stdout.rfind('}')) else {
-        return UpOutput::default();
-    };
-    if start < end {
-        serde_json::from_str::<UpOutput>(&stdout[start..=end]).unwrap_or_default()
-    } else {
-        UpOutput::default()
-    }
-}
-
-fn auth_url_from_text(text: &str) -> Option<String> {
-    text.split_whitespace()
-        .find(|word| word.starts_with("https://login.tailscale.com/"))
-        .map(|word| word.trim_end_matches(['.', ',', ';', ')', '"', '\'']).to_string())
-}
-
 fn cli_diagnostic(stderr: &str, stdout: &str) -> String {
     let text = if stderr.trim().is_empty() { stdout } else { stderr };
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -274,60 +246,104 @@ fn cli_diagnostic(stderr: &str, stdout: &str) -> String {
     }
 }
 
-/// Runs a short interactive `tailscale up --json`, returning the fresh login
-/// URL. The CLI is allowed to time out waiting for browser auth; the daemon
-/// keeps the login URL valid and the UI polls the status afterwards.
+/// A running `tailscale up --json` must stay alive until the browser login
+/// finishes: passing `--timeout` makes the CLI roll the login back on exit,
+/// which invalidated the URL and dropped the key login. Keeping one child
+/// also lets repeated Connect clicks reuse the same sign-in URL.
+static LOGIN_CHILD: tokio::sync::Mutex<Option<tokio::process::Child>> =
+    tokio::sync::Mutex::const_new(None);
+
+async fn failed_child_diagnostic(child: tokio::process::Child) -> String {
+    match child.wait_with_output().await {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            cli_diagnostic(&stderr, &stdout)
+        }
+        Err(e) => format!("не удалось получить вывод tailscale up: {e}"),
+    }
+}
+
+/// Starts (or reuses) an interactive `tailscale up --json`, waits for the
+/// daemon to publish a fresh login URL and leaves the child running so the
+/// sign-in stays valid until it is completed in the browser.
 pub async fn up_and_get_auth_url() -> Result<Option<String>, String> {
     let exe = tailscale_exe();
     if !is_installed() {
         return Err(format!("Tailscale CLI не найден: {}", exe.display()));
     }
+    let mut slot = LOGIN_CHILD.lock().await;
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(None) => {
+                if let Ok(status) = status_json().await {
+                    if status.backend_state == "Running" {
+                        return Ok(None);
+                    }
+                    if !status.auth_url.is_empty() {
+                        return Ok(Some(status.auth_url));
+                    }
+                }
+                return Err("tailscale up уже ожидает подтверждения входа, ссылка ещё не готова — повторите через пару секунд".to_string());
+            }
+            Ok(Some(exit)) => {
+                let child = slot.take().expect("child was checked");
+                if exit.success() {
+                    return Ok(None);
+                }
+                let diag = failed_child_diagnostic(child).await;
+                return Err(format!("tailscale up завершился с ошибкой: {diag}"));
+            }
+            Err(_) => {
+                slot.take();
+            }
+        }
+    }
     if let Ok(status) = status_json().await {
         if status.backend_state == "Running" {
             return Ok(None);
         }
     }
+    let _ = set_self_update_flags().await;
     let mut cmd = Command::new(&exe);
-    cmd.args(["up", "--json", "--timeout=2s"])
+    cmd.args(["up", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(false);
     #[cfg(windows)]
     {
         cmd.creation_flags(0x0800_0000);
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить tailscale up: {e}"))?;
-    let output = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output())
-        .await
-        .map_err(|_| "tailscale up не ответил вовремя".to_string())?
-        .map_err(|e| format!("Ошибка запуска tailscale up: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = parse_up_output(&stdout);
-    if let Some(url) = parsed.auth_url.filter(|u| !u.trim().is_empty()) {
-        return Ok(Some(url.trim().to_string()));
-    }
-    if let Some(url) = auth_url_from_text(&stdout).or_else(|| auth_url_from_text(&stderr)) {
-        return Ok(Some(url));
-    }
-    if parsed.backend_state.as_deref() == Some("Running") || output.status.success() {
-        return Ok(None);
-    }
-    if let Ok(status) = status_json().await {
-        if !status.auth_url.is_empty() {
-            return Ok(Some(status.auth_url));
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(status) = status_json().await {
+            if status.backend_state == "Running" {
+                return Ok(None);
+            }
+            if !status.auth_url.is_empty() {
+                let url = status.auth_url.clone();
+                *slot = Some(child);
+                return Ok(Some(url));
+            }
         }
-        if status.backend_state == "Running" {
-            return Ok(None);
+        match child.try_wait() {
+            Ok(Some(exit)) => {
+                if exit.success() {
+                    return Ok(None);
+                }
+                let diag = failed_child_diagnostic(child).await;
+                return Err(format!("tailscale up завершился с ошибкой: {diag}"));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("Ошибка ожидания tailscale up: {e}")),
         }
     }
-    Err(format!(
-        "tailscale up завершился с ошибкой: {}",
-        cli_diagnostic(&stderr, &stdout)
-    ))
+    *slot = Some(child);
+    Err("tailscale up запущен, но ссылка входа не появилась. Нажмите «Подключить» ещё раз.".to_string())
 }
 
 /// Only official Tailscale pages and the project's own links may be opened
@@ -438,11 +454,16 @@ pub async fn prefs_state() -> Option<super::types::TailscalePrefsState> {
     })
 }
 
+/// Managed settings: disable Tailscale self-updates and enable Unattended Mode.
+/// Without Unattended Mode the Windows service stops the backend as soon as
+/// the official tray GUI (or the `tailscale up` CLI) disconnects, which
+/// dropped logins and made the status fall back to "starting".
 pub async fn set_self_update_flags() -> Result<(), String> {
     let args = vec![
         "set".to_string(),
         "--auto-update=false".to_string(),
         "--update-check=false".to_string(),
+        "--unattended=true".to_string(),
     ];
     run_cli(&args, Duration::from_secs(15))
         .await
@@ -490,6 +511,8 @@ pub async fn up_with_auth_key(key: &str) -> Result<(), String> {
             return Ok(());
         }
     }
+    // Keep the daemon running after this CLI process exits.
+    let _ = set_self_update_flags().await;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -513,7 +536,7 @@ pub async fn up_with_auth_key(key: &str) -> Result<(), String> {
     let _cleanup = TempKeyFile(path.clone());
     let file_arg = format!("--auth-key=file:{}", path.display());
     let mut cmd = Command::new(&exe);
-    cmd.args(["up", file_arg.as_str(), "--timeout=25s"])
+    cmd.args(["up", file_arg.as_str()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -525,7 +548,7 @@ pub async fn up_with_auth_key(key: &str) -> Result<(), String> {
     let child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить tailscale up: {e}"))?;
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
         .await
         .map_err(|_| "tailscale up не ответил вовремя".to_string())?
         .map_err(|e| format!("Ошибка запуска tailscale up: {e}"))?;
@@ -584,22 +607,6 @@ mod tests {
         assert!(non_empty_arg("node\n--foo", "exit-node").is_err());
         assert!(non_empty_arg("node-1.tailnet.ts.net", "exit-node").is_ok());
         assert!(non_empty_arg("", "exit-node").is_err());
-    }
-
-    #[test]
-    fn up_output_extracts_fresh_auth_url() {
-        let json = r#"{
-            "AuthURL": "https://login.tailscale.com/a/abc123",
-            "BackendState": "NeedsLogin",
-            "QR": "ignored"
-        }"#;
-        let parsed = parse_up_output(json);
-        assert_eq!(parsed.backend_state.as_deref(), Some("NeedsLogin"));
-        assert_eq!(parsed.auth_url.as_deref(), Some("https://login.tailscale.com/a/abc123"));
-        assert_eq!(
-            auth_url_from_text("To authenticate, visit: https://login.tailscale.com/a/xyz.\n"),
-            Some("https://login.tailscale.com/a/xyz".to_string())
-        );
     }
 
     #[test]
