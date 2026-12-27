@@ -6158,14 +6158,16 @@ dependencies = [
 
 [[package]]
 name = "zapret2-supervisor"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "embed-resource 2.5.2",
  "hex",
  "hickory-proto",
  "libc",
  "parking_lot",
+ "percent-encoding",
  "plist",
  "quinn",
  "rand 0.8.8",
@@ -6189,6 +6191,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "url",
  "webpki-roots 0.26.11",
  "webview2-com",
  "windows 0.58.0",

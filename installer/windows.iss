@@ -15,6 +15,10 @@
 AppId={{9286B3B0-2F67-4730-B075-DA9D6F43EBC9}
 AppName=zapret2-gui
 AppVersion={#AppVersion}
+#if Pos("-", AppVersion) == 0
+VersionInfoVersion={#AppVersion}.0
+#endif
+VersionInfoDescription=zapret2-gui Windows x64 Setup
 AppVerName=zapret2-gui {#AppVersion}
 AppPublisher=xrerobus
 AppPublisherURL=https://github.com/xrerobus/zapret2-tailscale
@@ -65,9 +69,10 @@ Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm
 
 [Dirs]
 Name: "{app}\configs"; Flags: uninsneveruninstall
+Name: "{app}\data"; Flags: uninsneveruninstall
 
 [Files]
-Source: "{#PackageDir}\*"; DestDir: "{app}"; Excludes: "\configs,logs,\unins*,*-user.txt,list-auto.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PackageDir}\*"; DestDir: "{app}"; Excludes: "\configs,\data,logs,\unins*,*-user.txt,list-auto.txt,*.tmp,*.backup,*.zip,\bin\usque\config.json,\bin\usque\pending.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PackageDir}\configs\README.txt"; DestDir: "{app}\configs"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
 Source: "{#PackageDir}\*-user.txt"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist uninsneveruninstall recursesubdirs skipifsourcedoesntexist
 Source: "{#PackageDir}\list-auto.txt"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist uninsneveruninstall recursesubdirs skipifsourcedoesntexist

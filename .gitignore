@@ -81,3 +81,12 @@ Desktop.ini
 /bin/tpws-LICENSE.txt
 /src-tauri/macos-packages/
 /src-tauri/gen/schemas/macOS-schema.json
+
+/bin/sing-box/
+**/data/warp/
+**/data/vpn/
+
+**/data/tunnels/
+/bin/usque/
+
+/bin/xray-masque/

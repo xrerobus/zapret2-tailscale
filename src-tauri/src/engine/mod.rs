@@ -3,6 +3,7 @@ pub mod events;
 pub mod imported_strategies;
 pub mod logger;
 pub mod managed;
+pub mod tunnel_guard;
 pub mod probes;
 // The classifier's entry points live in the GUI binary (commands.rs);
 // the svc binary compiles the shared engine tree but never invokes it,

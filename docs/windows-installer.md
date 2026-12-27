@@ -1,7 +1,7 @@
 # Windows installer
 
 The Windows workflow builds an Inno Setup installer alongside the portable
-package for stable releases. The `v1.7.1` release includes both the installer
+package for stable releases. The `v1.7.2` release includes both the installer
 and the portable ZIP.
 
 The installer uses the same `release-pkg` directory as the portable archive. It
@@ -11,7 +11,7 @@ Evergreen Runtime only when missing. That download needs internet access; the
 included bootstrapper is checked for Microsoft's Authenticode signature during
 the build.
 
-To build from a complete staged package:
+For a fresh staging directory, run `./scripts/setup_tunnels.ps1`, `npm run build`, `cargo build --manifest-path src-tauri/Cargo.toml --release --locked --bins` and `./scripts/stage_windows.ps1 -Destination release-pkg` from the repository root after setting up the usual zapret2 binaries. Use a new directory each time. To build from a complete staged package:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1 -PackageDir release-pkg -OutputDir installer-output

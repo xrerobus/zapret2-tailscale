@@ -940,6 +940,10 @@ impl Supervisor {
         mode: StartMode,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), ProcessError> {
+        #[cfg(windows)]
+        if super::tunnel_guard::active("tun.lock") {
+            return Err(ProcessError::SpawnFailed(std::io::Error::other("Отключите TUN перед запуском zapret2")));
+        }
         // SECURITY (M-1): fail-closed privilege gate lives INSIDE the start
         // path, not only in the IPC command. The tray "Включить обход" item and
         // the --autostart path call start() directly; without this gate the engine
@@ -2949,6 +2953,8 @@ impl Supervisor {
             }
         }
 
+        #[cfg(windows)]
+        super::tunnel_guard::exclusion(&mut final_args).map_err(ProcessError::SpawnFailed)?;
         Ok(final_args)
     }
 

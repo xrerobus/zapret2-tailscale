@@ -4,11 +4,18 @@ param([string]$PackageDir = 'release-pkg', [string]$OutputDir = 'installer-outpu
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $package = (Resolve-Path -LiteralPath $PackageDir).Path
-foreach ($required in @('zapret2.exe','zapret2-svc.exe','zapret2-logon.exe','bin\winws2.exe','bin\WinDivert64.sys','strategies\zapret-lib.lua','LICENSE')) {
+foreach ($required in @('zapret2.exe','zapret2-svc.exe','zapret2-logon.exe','bin\winws2.exe','bin\WinDivert64.sys','strategies\zapret-lib.lua','LICENSE','bin\usque\usque.exe','bin\xray-masque\xray.exe','bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe','bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\libcronet.dll')) {
     if (!(Test-Path -LiteralPath (Join-Path $package $required) -PathType Leaf)) { throw "Incomplete package: $required" }
 }
 $version = (Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') { throw 'Invalid app version' }
+foreach ($file in @('zapret2.exe','zapret2-svc.exe','zapret2-logon.exe')) {
+    $actual = (Get-Item -LiteralPath (Join-Path $package $file)).VersionInfo.ProductVersion
+    if (($actual -split '[-+]')[0] -ne ($version -split '-')[0]) { throw "Stale package: $file is $actual, expected $version" }
+}
+foreach ($privatePath in @('data','logs','bin\usque\config.json','bin\usque\pending.json')) {
+    if (Test-Path -LiteralPath (Join-Path $package $privatePath)) { throw "Remove private state from the staging directory: $privatePath" }
+}
 $output = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)).FullName
 $toolRoot = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'zapret-installer-tools' } else { Join-Path $env:LOCALAPPDATA 'Temp\opencode\installer-tools' }
 [void][IO.Directory]::CreateDirectory($toolRoot)
@@ -21,7 +28,7 @@ if (!$Iscc) {
         }
         $expected = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
         if ((Get-FileHash -LiteralPath $compilerSetup -Algorithm SHA256).Hash -ne $expected) { throw 'Inno Setup SHA-256 mismatch' }
-        $process = Start-Process -FilePath $compilerSetup -ArgumentList @('/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/NOICONS',('/DIR="' + (Split-Path -Parent $Iscc) + '"')) -Wait -PassThru
+        $process = Start-Process -WindowStyle Hidden -FilePath $compilerSetup -ArgumentList @('/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/NOICONS',('/DIR="' + (Split-Path -Parent $Iscc) + '"')) -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw "Compiler setup failed: $($process.ExitCode)" }
     }
 }

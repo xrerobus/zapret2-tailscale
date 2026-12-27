@@ -61,6 +61,8 @@ const DnsView = React.lazy(() => import("./components/views/DnsView").then(m => 
 const DiagnosticsLogsView = React.lazy(() => import("./components/views/DiagnosticsLogsView").then(m => ({ default: m.DiagnosticsLogsView })));
 const SettingsView = React.lazy(() => import("./components/views/SettingsView").then(m => ({ default: m.SettingsView })));
 const TailscaleView = React.lazy(() => import("./components/views/TailscaleView").then(m => ({ default: m.TailscaleView })));
+const VpnView = React.lazy(() => import("./components/views/VpnView"));
+const WarpView = React.lazy(() => import("./components/views/WarpView").then(m => ({ default: m.WarpView })));
 
 const EXPERT_MODE_STORAGE_KEY = "zapret2.expert_mode";
 
@@ -1474,6 +1476,8 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeTab === "vpn" && <VpnView />}
+          {activeTab === "warp" && <WarpView />}
           {activeTab === "telegram" && <TelegramView onRefreshLogs={handleRefreshLogs} />}
 
           {activeTab === "tailscale" && <TailscaleView />}

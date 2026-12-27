@@ -220,6 +220,9 @@ pub struct AppState {
     /// `install_update` fails closed while any of them is active, so the
     /// installation directory is never renamed out from under a running child.
     pub sidecars: Vec<Arc<dyn crate::engine::managed::ManagedSidecar>>,
+    pub vpn: Arc<crate::vpn::Vpn>,
+    /// Isolated WARP tab sidecar (`usque`). Untouched by official warp-cli.
+    pub warp_usque: Arc<crate::warp_usque::WarpUsqueManager>,
     /// Where the Telegram bridge runs: in-process or inside zapret2-svc.exe.
     /// Swapped to Remote when the GUI attaches to a running service.
     pub tgproxy: Arc<parking_lot::RwLock<crate::svc_client::TgproxyBackend>>,
@@ -414,6 +417,7 @@ pub async fn start_supervisor(
 ) -> Result<(), String> {
     let mut revision = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
+    if state.vpn.tun() || state.warp_usque.tun() { return Err("Сначала отключите TUN".into()); }
     if let Some(expected) = expected {
         // A restore or watchdog switch must act on the backend it measured.
         let backend = state.backend.read().clone();
@@ -705,6 +709,13 @@ async fn graceful_exit_inner(
 
     if !tgproxy.is_remote() {
         let _ = tokio::time::timeout(Duration::from_secs(5), tgproxy.stop()).await;
+    }
+
+    // Stop our own WARP (usque) child and clean its TUN routes.
+    {
+        app.state::<AppState>().vpn.stop().await;
+        let warp_usque = app.state::<AppState>().warp_usque.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(8), warp_usque.stop()).await;
     }
 
     if !backend.is_remote() {
@@ -1088,7 +1099,7 @@ fn confirmation_pid(expected: &EngineSnapshot, strategy_id: &str) -> Result<u32,
     Err("ENGINE_CHANGED".into())
 }
 
-async fn live_probe_status(backend: &crate::svc_client::SupervisorBackend) -> Result<SupervisorStatus, String> {
+pub(crate) async fn live_probe_status(backend: &crate::svc_client::SupervisorBackend) -> Result<SupervisorStatus, String> {
     use crate::svc_client::SupervisorBackend;
     // A cached status is useful for the UI but cannot validate a probe.
     match backend {

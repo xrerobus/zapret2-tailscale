@@ -3,6 +3,9 @@ mod dns_check;
 mod network;
 mod gui_instance;
 mod warp;
+mod warp_usque;
+mod tunnels;
+mod vpn;
 mod engine;
 mod svc_client;
 mod svc_ipc;
@@ -210,6 +213,8 @@ async fn main() {
             // Only the primary GUI owns a log writer, a job object and a bridge.
             let supervisor = Arc::new(Supervisor::new()?);
             let tgproxy = Arc::new(engine::tgproxy::TgProxyManager::new(supervisor.clone()));
+            let vpn = Arc::new(vpn::Vpn::new());
+            let warp_usque = Arc::new(warp_usque::WarpUsqueManager::new());
             let diagnostics = Arc::new(engine::DiagnosticsService::new());
             let metrics = diagnostics.clone();
             app.listen("state-changed", move |_| metrics.invalidate());
@@ -226,13 +231,28 @@ async fn main() {
                     resolved: None,
                     resolved_at: None,
                 })),
-                sidecars: Vec::new(),
+                sidecars: vec![vpn.clone(), warp_usque.clone() as Arc<dyn engine::managed::ManagedSidecar>],
+                warp_usque,
+                vpn,
                 tgproxy: Arc::new(parking_lot::RwLock::new(
                     crate::svc_client::TgproxyBackend::Local(tgproxy.clone()),
                 )),
                 classifier_lock: Arc::new(tokio::sync::Mutex::new(())),
                 classifier_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 classifier_restored: parking_lot::Mutex::new(Some(recovery)),
+            });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let state = handle.state::<AppState>();
+                    if commands::ensure_not_exiting(&state).is_err() { break; }
+                    if !state.warp_usque.is_running() && !state.vpn.active() { continue; }
+                    let mut rev = state.start_gate.write().await;
+                    if commands::ensure_not_exiting(&state).is_err() { break; }
+                    state.warp_usque.monitor(&state, &mut rev).await;
+                    state.vpn.monitor(&state, *rev).await;
+                }
             });
             // The main window is built here, not from tauri.conf.json:
             // on Windows the WebView2 data folder must follow the
@@ -670,6 +690,22 @@ async fn main() {
             dns_check::check_resolver,
             dns_check::cancel_resolver_check,
             warp::warp_client,
+            vpn::vpn_open_happ,
+            vpn::vpn_telegram,
+            vpn::vpn_status,
+            vpn::vpn_import,
+            vpn::vpn_connect,
+            vpn::vpn_stop,
+            vpn::vpn_ping,
+            vpn::vpn_remove,
+            warp_usque::warp_usque_status,
+            warp_usque::warp_usque_register,
+            warp_usque::warp_usque_enroll,
+            warp_usque::warp_usque_set_mode,
+            warp_usque::warp_usque_set_ports,
+            warp_usque::warp_usque_start,
+            warp_usque::warp_usque_stop,
+            warp_usque::warp_usque_refresh_trace,
             commands::set_system_dns,
             commands::add_custom_dns,
             commands::remove_custom_dns,

@@ -364,7 +364,7 @@ const DPAPI_PREFIX: &str = "dpapi:";
 
 /// Protects `plaintext` with DPAPI (current user + machine) for at-rest
 /// storage. Returns the `"dpapi:<hex>"` envelope for the settings file.
-fn dpapi_protect(plaintext: &str) -> Result<String, String> {
+pub(crate) fn dpapi_protect(plaintext: &str) -> Result<String, String> {
     let bytes = plaintext.as_bytes();
     let blob_in = CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
@@ -405,7 +405,7 @@ fn dpapi_protect(plaintext: &str) -> Result<String, String> {
 }
 
 /// Unwraps a `"dpapi:<hex>"` envelope produced by [`dpapi_protect`].
-fn dpapi_unprotect(stored: &str) -> Result<String, String> {
+pub(crate) fn dpapi_unprotect(stored: &str) -> Result<String, String> {
     let hex = stored
         .strip_prefix(DPAPI_PREFIX)
         .ok_or_else(|| "not a dpapi envelope".to_string())?;

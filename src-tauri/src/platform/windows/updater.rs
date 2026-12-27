@@ -644,7 +644,14 @@ fn is_user_list_file(name: &str) -> bool {
 /// personal domain additions.
 fn restore_user_data(backup: &Path, install: &Path) -> Result<(), String> {
     // 1. Known user-owned config files.
-    for rel in ["configs/app_settings.json", "configs/custom_profiles.json", "configs/network_profiles.json", "installed.txt"] {
+    // Only durable tunnel data belongs to the new installation. Copy the
+    // DPAPI envelope as bytes. Never migrate leases or live MASQUE copies.
+    for rel in [
+        "configs/app_settings.json", "configs/custom_profiles.json",
+        "configs/network_profiles.json", "installed.txt",
+        "data/warp/config.json", "data/warp/prefs.json",
+        "data/warp/pending.json", "data/vpn/profiles.json",
+    ] {
         let src = backup.join(rel);
         if src.is_file() {
             let dst = install.join(rel);
@@ -1328,7 +1335,21 @@ mod tests {
             fs::write(backup.join(name), name).unwrap();
         }
 
+        let tunnel_files = [
+            "data/warp/config.json", "data/warp/prefs.json",
+            "data/warp/pending.json", "data/vpn/profiles.json",
+        ];
+        for name in tunnel_files.into_iter().chain(["data/vpn/active-masque.json", "data/tunnels/tun.lock"]) {
+            let path = backup.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name.as_bytes()).unwrap();
+        }
         restore_user_data(&backup, &install).unwrap();
+        for name in tunnel_files {
+            assert_eq!(fs::read(install.join(name)).unwrap(), name.as_bytes());
+        }
+        assert!(!install.join("data/vpn/active-masque.json").exists());
+        assert!(!install.join("data/tunnels/tun.lock").exists());
         assert_eq!(fs::read_to_string(install.join("configs/network_profiles.json")).unwrap(), "local-profile");
         for name in ["installed.txt", "unins001.exe", "unins001.dat", "unins001.msg"] {
             assert_eq!(fs::read_to_string(install.join(name)).unwrap(), name);

@@ -1,0 +1,9 @@
+.vpn-view textarea.t-input { width: 100%; height: auto; min-height: 74px; resize: vertical; }
+.vpn-view summary { cursor: pointer; font-size: 13px; }
+.vpn-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; font-size: 12px; }
+.vpn-fields input { display: block; width: 100%; margin-top: 6px; }
+.vpn-row { display: grid; grid-template-columns: auto minmax(40px, 1fr) auto auto auto; align-items: center; gap: 8px; font-size: 13px; }
+.vpn-row strong { font-size: 11px; color: rgb(var(--sun-2)); }
+.vpn-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vpn-row .t-btn { padding: 6px 9px; }
+.vpn-view .warp-card { flex-shrink: 0; }

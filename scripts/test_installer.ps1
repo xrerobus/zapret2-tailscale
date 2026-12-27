@@ -16,7 +16,7 @@ $testRoot = Join-Path $env:RUNNER_TEMP ('zapret-setup-' + [guid]::NewGuid().ToSt
 $appDir = Join-Path $testRoot 'application with spaces'
 [void][IO.Directory]::CreateDirectory($testRoot)
 function Run-Setup([string]$Executable, [string[]]$Arguments) {
-    $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -Wait -PassThru
+    $process = Start-Process -WindowStyle Hidden -FilePath $Executable -ArgumentList $Arguments -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "Setup failed with exit code $($process.ExitCode); logs: $testRoot" }
 }
 function Require-File([string]$Relative) {
@@ -24,12 +24,12 @@ function Require-File([string]$Relative) {
 }
 $installArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART', '/NOICONS', '/TASKS=', ('/DIR="' + $appDir + '"'))
 Run-Setup $setup ($installArgs + ('/LOG="' + (Join-Path $testRoot 'install.log') + '"'))
-foreach ($file in @('zapret2.exe', 'zapret2-svc.exe', 'zapret2-logon.exe', 'bin\winws2.exe', 'bin\WinDivert64.sys', 'strategies\zapret-lib.lua', 'installed.txt', 'unins000.exe', 'unins000.dat')) {
+foreach ($file in @('zapret2.exe', 'zapret2-svc.exe', 'zapret2-logon.exe', 'bin\winws2.exe', 'bin\usque\usque.exe','bin\xray-masque\xray.exe', 'bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe', 'bin\WinDivert64.sys', 'strategies\zapret-lib.lua', 'installed.txt', 'unins000.exe', 'unins000.dat')) {
     Require-File $file
 }
 # Existing profiles, personal lists and learned domains must survive reinstall
 # and removal byte-for-byte. Include data absent from the release package.
-$personal = @('configs\app_settings.json', 'configs\custom_profiles.json', 'configs\network_profiles.json',
+$personal = @('data\warp\config.json','data\warp\prefs.json','data\vpn\profiles.json', 'configs\app_settings.json', 'configs\custom_profiles.json', 'configs\network_profiles.json',
     'bin\lists\list-general-user.txt', 'bin\lists\list-auto.txt', 'bin\lists\private-user.txt', 'lists\list-general-user.txt')
 $expected = @{}
 foreach ($file in $personal) {

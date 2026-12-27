@@ -1,0 +1,537 @@
+mod happ;
+mod import;
+mod xray;
+use crate::{
+    commands::{ensure_not_exiting, AppState},
+    engine::ManagedSidecar,
+    tunnels::*,
+};
+pub use happ::*;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tauri::State;
+
+#[derive(Serialize, Deserialize)]
+struct Profile {
+    kind: String,
+    name: String,
+    node: Value,
+}
+impl Profile {
+    fn address(&self) -> Result<(&str, u16), String> {
+        let n = &self.node;
+        let (host, p) = match self.kind.as_str() {
+            "MASQUE" => (&n["endpoint_v4"], 443),
+            "WIREGUARD" | "AWG" => (
+                &n["peers"][0]["address"],
+                n["peers"][0]["port"].as_u64().unwrap_or_default(),
+            ),
+            _ => (&n["server"], n["server_port"].as_u64().unwrap_or_default()),
+        };
+        Ok((
+            host.as_str()
+                .filter(|h| !h.is_empty())
+                .ok_or("Нет адреса")?,
+            u16::try_from(p)
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or("Нет порта")?,
+        ))
+    }
+    fn new(kind: &str, name: &str, node: Value) -> Result<Self, String> {
+        let mut p = Self {
+            kind: kind.into(),
+            name: name.chars().filter(|c| !c.is_control()).take(100).collect(),
+            node,
+        };
+        let (host, _) = p.address()?;
+        if p.name.is_empty() {
+            p.name = host.into()
+        }
+        Ok(p)
+    }
+}
+fn dir() -> PathBuf {
+    crate::warp_usque::data_root().join("vpn")
+}
+fn encode_profiles(items: &[Profile]) -> Result<Vec<u8>, String> {
+    let raw = serde_json::to_string(items).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let raw = serde_json::to_string(&crate::platform::settings::dpapi_protect(&raw)?)
+        .map_err(|e| e.to_string())?;
+    Ok(raw.into_bytes())
+}
+fn decode_profiles(bytes: &[u8]) -> Result<Vec<Profile>, String> {
+    #[cfg(windows)]
+    if let Ok(envelope) = serde_json::from_slice::<String>(bytes) {
+        let raw = crate::platform::settings::dpapi_unprotect(&envelope)?;
+        return serde_json::from_str(&raw).map_err(|_| "Повреждены профили VPN".into());
+    }
+    serde_json::from_slice(bytes).map_err(|_| "Повреждён profiles.json".into())
+}
+fn profiles() -> Result<Vec<Profile>, String> {
+    let path = dir().join("profiles.json");
+    match fs::read(path) {
+        Ok(b) => decode_profiles(&b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
+    }
+}
+fn save(items: &[Profile]) -> Result<(), String> {
+    fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    let tmp = dir().join("profiles.tmp");
+    fs::write(&tmp, encode_profiles(items)?)
+        .and_then(|_| fs::rename(tmp, dir().join("profiles.json")))
+        .map_err(|e| e.to_string())
+}
+#[derive(Default)]
+pub struct Vpn {
+    session: Mutex<Option<(usize, Session)>>,
+    error: Mutex<Option<String>>,
+    bypass: Mutex<(Vec<String>, Vec<String>)>,
+}
+impl Vpn {
+    pub fn new() -> Self {
+        // A killed GUI may have exited between writing and starting usque.
+        let _ = fs::remove_file(dir().join("active-masque.json"));
+        Self::default()
+    }
+    pub fn active(&self) -> bool {
+        self.session.lock().is_some()
+    }
+    pub fn tun(&self) -> bool {
+        self.session
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, s)| s.pause.is_some())
+    }
+    pub async fn stop(&self) -> Option<Pause> {
+        let ss = self.session.lock().take();
+        if let Some((_, ss)) = ss {
+            let pause = ss.stop().await;
+            let _ = fs::remove_file(dir().join("active-masque.json"));
+            return pause;
+        }
+        None
+    }
+    pub async fn monitor(&self, state: &AppState, rev: u32) {
+        let died = self.session.lock().as_mut().is_some_and(|(_, s)| s.dead());
+        if died || (self.tun() && blocked(state).await) {
+            *self.error.lock() = Some(
+                if died {
+                    "Ядро завершилось"
+                } else {
+                    "TUN остановлен из-за Exit Node или недоступности службы"
+                }
+                .into(),
+            );
+            if let Some(p) = self.stop().await {
+                if let Err(e) = p.resume(state, rev).await {
+                    *self.error.lock() = Some(e)
+                }
+            }
+        }
+    }
+}
+impl ManagedSidecar for Vpn {
+    fn name(&self) -> &'static str {
+        "vpn"
+    }
+    fn is_active(&self) -> bool {
+        self.active()
+    }
+}
+#[tauri::command]
+pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
+    let list: Vec<_> = profiles()?
+        .iter()
+        .map(|p| json!({"kind":p.kind,"name":p.name}))
+        .collect();
+    let lock = state.vpn.session.lock();
+    let bypass = state.vpn.bypass.lock();
+    Ok(
+        json!({"domains":bypass.0,"processes":bypass.1,"profiles":list,"active":lock.as_ref().map(|(id,_)|id),"port":lock.as_ref().map(|(_,s)|s.port),"tun":lock.as_ref().is_some_and(|(_,s)|s.pause.is_some()),"error":state.vpn.error.lock().clone()}),
+    )
+}
+async fn subscription(mut text: String, allow_http: bool) -> Result<Vec<Profile>, String> {
+    const MAX: usize = 2 * 1024 * 1024;
+    let http = text.trim().starts_with("http://");
+    if http && !allow_http {
+        return Err("Подтвердите загрузку подписки по HTTP".into());
+    }
+    if http || text.trim().starts_with("https://") {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("zapret2-gui/1.7.2")
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "HTTP")?;
+        let mut r = client
+            .get(text.trim())
+            .send()
+            .await
+            .map_err(|_| "Ошибка загрузки подписки")?;
+        if !r.status().is_success() {
+            return Err(format!("HTTP {}", r.status()));
+        }
+        let mut bytes = vec![];
+        while let Some(b) = r.chunk().await.map_err(|_| "Ошибка загрузки")? {
+            if bytes.len() + b.len() > MAX {
+                return Err("Лимит 2 МБ".into());
+            }
+            bytes.extend_from_slice(&b)
+        }
+        text = String::from_utf8(bytes).map_err(|_| "UTF-8")?;
+    }
+    if text.len() > MAX {
+        return Err("Лимит 2 МБ".into());
+    }
+    import::parse(&text)
+}
+#[tauri::command]
+pub fn vpn_telegram(id: usize) -> Result<(), String> {
+    let list = profiles()?;
+    let p = list
+        .get(id)
+        .filter(|p| p.kind == "MTProto")
+        .ok_or("Нет профиля MTProto")?;
+    let (host, port) = p.address()?;
+    let mut link = url::Url::parse("tg://proxy").unwrap();
+    link.query_pairs_mut()
+        .append_pair("server", host)
+        .append_pair("port", &port.to_string())
+        .append_pair("secret", p.node["secret"].as_str().ok_or("MTProto")?);
+    tauri_plugin_opener::open_url(link.as_str(), None::<&str>)
+        .map_err(|_| "Не удалось открыть Telegram".into())
+}
+#[tauri::command]
+pub async fn vpn_import(
+    state: State<'_, AppState>,
+    text: String,
+    allow_http: Option<bool>,
+) -> Result<usize, String> {
+    let incoming = subscription(text, allow_http.unwrap_or(false)).await?;
+    let _g = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
+    let mut list = profiles()?;
+    let before = list.len();
+    for p in incoming {
+        if !list.iter().any(|old| old.node == p.node) {
+            list.push(p)
+        }
+    }
+    save(&list)?;
+    Ok(list.len() - before)
+}
+#[tauri::command]
+pub async fn vpn_remove(state: State<'_, AppState>, id: usize) -> Result<(), String> {
+    let _g = state.start_gate.write().await;
+    if state.vpn.active() {
+        return Err("Сначала отключите VPN".into());
+    }
+    let mut list = profiles()?;
+    if id >= list.len() {
+        return Err("Нет профиля".into());
+    }
+    list.remove(id);
+    save(&list)
+}
+#[tauri::command]
+pub async fn vpn_ping(id: usize) -> Result<u64, String> {
+    let list = profiles()?;
+    let addr = list.get(id).ok_or("Нет профиля")?.address()?;
+    let t = Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| "TCP timeout")?
+        .map_err(|_| "TCP недоступен")?;
+    Ok(t.elapsed().as_millis() as u64)
+}
+#[tauri::command]
+pub async fn vpn_stop(state: State<'_, AppState>) -> Result<(), String> {
+    let rev = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
+    if let Some(p) = state.vpn.stop().await {
+        p.resume(&state, *rev).await?
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn vpn_connect(
+    state: State<'_, AppState>,
+    id: usize,
+    tun: bool,
+    domains: Vec<String>,
+    processes: Vec<String>,
+) -> Result<(), String> {
+    let mut rev = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
+    if state.vpn.active() {
+        return Err("Сначала отключите VPN".into());
+    }
+    if (state.warp_usque.tun() && !tun)
+        || (tun && state.warp_usque.is_running() && !state.warp_usque.tun())
+    {
+        return Err("Сначала отключите WARP".into());
+    }
+    if tun && blocked(&state).await {
+        return Err("Exit Node активен или недоступен статус службы".into());
+    }
+    let list = profiles()?;
+    let p = list.get(id).ok_or("Нет профиля")?;
+    if p.kind == "MTProto" {
+        return Err("MTProto открывается в Telegram".into());
+    }
+    let mut ss = Session::new()?;
+    let port = available(2080)?;
+    let tmp = dir().join("active-masque.json");
+    let result = async {
+        let (node, bypass) = if xray::supported(&p.kind, &p.node)
+            && (!tun || p.kind != "VMESS" || p.address()?.0.parse::<std::net::Ipv4Addr>().is_ok())
+        {
+            let ip = p.address()?.0.parse().ok();
+            if tun && ip.is_none() {
+                return Err("Для MASQUE TUN нужен IPv4 адрес сервера".into());
+            }
+            let local = available(0)?;
+            if tun {
+                ss.prepare_tun(&state, &mut rev).await?
+            }
+            xray::start(&mut ss, &p.node, local).await?;
+            (socks(local), ip)
+        } else if p.kind == "MASQUE" {
+            let ip = p.address()?.0.parse().map_err(|_| "endpoint_v4")?;
+            let local = available(0)?;
+            fs::write(&tmp, serde_json::to_vec(&p.node).unwrap()).map_err(|e| e.to_string())?;
+            if tun {
+                if core().is_none() {
+                    return Err("Нет sing-box-lx".into());
+                }
+                ss.prepare_tun(&state, &mut rev).await?;
+            }
+            ss.usque(&tmp, local, false).await?;
+            // usque has consumed the config once the SOCKS listener is up.
+            fs::remove_file(&tmp).map_err(|e| e.to_string())?;
+            (socks(local), Some(ip))
+        } else {
+            (p.node.clone(), None)
+        };
+        let cfg = config(node, tun, port, bypass, domains.clone(), processes.clone());
+        ss.sing(&state, &mut rev, cfg, tun, port).await
+    }
+    .await;
+    if let Err(e) = result {
+        let pause = ss.stop().await;
+        let _ = fs::remove_file(tmp);
+        if let Some(p) = pause {
+            p.resume(&state, *rev).await?
+        }
+        return Err(e);
+    }
+    *state.vpn.error.lock() = None;
+    *state.vpn.bypass.lock() = (domains, processes);
+    *state.vpn.session.lock() = Some((id, ss));
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    fn samples() -> Vec<String> {
+        let key = STANDARD.encode([1u8; 32]);
+        let peer = STANDARD.encode([2u8; 32]);
+        let vm=STANDARD.encode(r#"{"add":"192.0.2.1","port":"443","id":"11111111-2222-4333-8444-555555555555","net":"ws","tls":"tls"}"#);
+        vec![format!("vless://11111111-2222-4333-8444-555555555555@192.0.2.1:443?security=reality&sni=example.org&pbk={}&sid=01&type=xhttp&path=%2Fa&mode=auto#test",peer.trim_end_matches('=')),
+ format!("vmess://{vm}"),"trojan://demo@192.0.2.1:443".into(),"hy2://demo@192.0.2.1:443".into(),
+ format!("ss://{}@192.0.2.1:443",STANDARD.encode("aes-128-gcm:demo")),
+ format!("wireguard://{}@192.0.2.1:443?address=10.1.1.2%2F32&publickey={peer}",key),
+ format!("[Interface]\nPrivateKey={key}\nAddress=10.1.1.2/32\nJc=4\nJmin=10\nJmax=20\nS1=30\nH1=1000-1100\n[Peer]\nPublicKey={peer}\nEndpoint=192.0.2.1:443\nPersistentKeepalive=25")]
+    }
+    #[test]
+    fn storage_roundtrip() {
+        let items = import::parse("trojan://fakePassword@192.0.2.1:443").unwrap();
+        let data = encode_profiles(&items).unwrap();
+        #[cfg(windows)]
+        assert!(!String::from_utf8_lossy(&data).contains("fakePassword"));
+        assert_eq!(decode_profiles(&data).unwrap()[0].node, items[0].node);
+    }
+    #[test]
+    fn uri_roundtrips_special_characters() {
+        let legacy = format!(
+            "ss://{}#tag",
+            STANDARD.encode("aes-128-gcm:demo/#@?@192.0.2.1:443")
+        );
+        assert_eq!(
+            import::parse(&legacy).unwrap()[0].node["password"],
+            "demo/#@?"
+        );
+        let vm = format!("{}#new%20tag", samples()[1]);
+        assert_eq!(import::parse(&vm).unwrap()[0].name, "new tag");
+        let p = import::parse("hy2://demo:pass@192.0.2.1:443").unwrap();
+        assert_eq!(p[0].node["password"], "demo:pass");
+        let wg =
+            import::parse("wireguard://demo@192.0.2.1:443?address=10.1.1.2/32&publickey=a+b%2Bc")
+                .unwrap();
+        assert_eq!(wg[0].node["peers"][0]["public_key"], "a+b+c");
+    }
+    #[test]
+    fn imports() {
+        let all = samples();
+        let links = serde_json::to_string(&all[..6]).unwrap();
+        let p = import::parse(&STANDARD.encode(links)).unwrap();
+        let xray = json!({"remarks":"Sample","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"192.0.2.1","port":443,"users":[{"id":"11111111-2222-4333-8444-555555555555"}]}]},"streamSettings":{"network":"tcp"}}]});
+        assert_eq!(import::parse(&xray.to_string()).unwrap()[0].name, "Sample");
+        assert_eq!(p.len(), 6);
+        assert_eq!(p[0].node["transport"]["path"], "/a");
+        assert_eq!(import::parse(&all[6]).unwrap()[0].node["jc"], 4);
+        assert!(import::parse("vless://secret@bad").is_err());
+        assert!(import::parse(r#"{"private_key":"test","endpoint_v4":"192.0.2.1"}"#).is_ok());
+        assert!(import::parse(r#"{"outbounds":[{"type":"direct"}]}"#).is_err());
+    }
+    #[test]
+    #[ignore = "requires local sing-box-lx"]
+    fn core_check() {
+        use std::io::Write;
+        for (i, s) in samples().iter().enumerate() {
+            let p = import::parse(s).unwrap().remove(0);
+            for tun in [false, true] {
+                let cfg = config(
+                    p.node.clone(),
+                    tun,
+                    2080,
+                    None,
+                    vec!["example.com".into()],
+                    vec!["app.exe".into()],
+                );
+                if i == 0 && tun {
+                    check(
+                        &config(
+                            socks(1080),
+                            true,
+                            2081,
+                            Some("192.0.2.1".parse().unwrap()),
+                            vec![],
+                            vec![],
+                        ),
+                        "MASQUE",
+                    )
+                }
+                check(&cfg, &p.kind);
+            }
+        }
+        fn check(cfg: &Value, name: &str) {
+            use std::process::{Command, Stdio};
+            let mut c = Command::new(core().expect("core"))
+                .args(["check", "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(cfg.to_string().as_bytes())
+                .unwrap();
+            let out = c.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    #[tokio::test]
+    async fn http_needs_confirmation() {
+        assert!(subscription("http://example.invalid/".into(), false)
+            .await
+            .err()
+            .unwrap()
+            .contains("HTTP"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an explicitly supplied test subscription and locally installed cores"]
+    async fn local_subscription() {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let Some(path) = std::env::var_os("ZAPRET_SUBSCRIPTION_TEST_FILE") else {
+            return;
+        };
+        let data = subscription(fs::read_to_string(path).unwrap(), true)
+            .await
+            .unwrap();
+        eprintln!("Imported {} entries", data.len());
+        let data = decode_profiles(&encode_profiles(&data).unwrap()).unwrap();
+        for p in data {
+            if p.kind == "MTProto" {
+                eprintln!("MTProto: Telegram link parsed");
+                continue;
+            }
+            let mut session = Session::new().unwrap();
+            let node = if xray::supported(&p.kind, &p.node) {
+                let local = available(0).unwrap();
+                xray::start(&mut session, &p.node, local).await.unwrap();
+                socks(local)
+            } else {
+                p.node
+            };
+            let port = available(0).unwrap();
+            for tun in [true, false] {
+                let cfg = config(node.clone(), tun, port, None, vec![], vec![]);
+                let mut cmd = command(&core().unwrap());
+                cmd.args([if tun { "check" } else { "run" }, "-c", "stdin"])
+                    .stdin(Stdio::piped());
+                let mut proc = launch(&mut cmd, &session.job).unwrap();
+                proc.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(cfg.to_string().as_bytes())
+                    .await
+                    .unwrap();
+                if tun {
+                    assert!(proc.wait().await.unwrap().success(), "{} check", p.kind);
+                    continue;
+                }
+                wait_ready(&mut proc, port).await.unwrap();
+                session.children.push(proc);
+            }
+            let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).unwrap();
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .proxy(proxy)
+                .timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let t = Instant::now();
+            let response = client
+                .get("https://www.gstatic.com/generate_204")
+                .send()
+                .await;
+            let status = match response {
+                Ok(r) => r.status().as_u16().to_string(),
+                Err(e) if e.is_timeout() => "timeout".into(),
+                Err(_) => "unavailable".into(),
+            };
+            eprintln!(
+                "{}: core OK, HTTPS {} ({} ms)",
+                p.kind,
+                status,
+                t.elapsed().as_millis()
+            );
+            session.stop().await;
+        }
+    }
+}

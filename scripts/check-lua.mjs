@@ -1,7 +1,16 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { LuaFactory } from 'wasmoon';
 
-const lua = await new LuaFactory().createEngine();
+// Wasmoon's WASI shim serializes argv[1] as single-byte text during
+// startup. Keep Unicode checkout paths out of that environment entry.
+const scriptPath = process.argv[1];
+let lua;
+try {
+  process.argv[1] = 'check-lua.mjs';
+  lua = await new LuaFactory().createEngine();
+} finally {
+  process.argv[1] = scriptPath;
+}
 let count = 0;
 try {
   for (const dir of ['strategies', 'bin']) {

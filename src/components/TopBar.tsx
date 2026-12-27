@@ -106,6 +106,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       presets: t.tabMeta.presetsTitle,
       diagnostics: t.tabMeta.diagnosticsTitle,
       dns: t.tabMeta.dnsTitle,
+      warp: t.nav.warp,
+      vpn: "VPN",
       telegram: "Telegram",
       tailscale: t.nav.tailscale,
       settings: t.tabMeta.settingsTitle,
