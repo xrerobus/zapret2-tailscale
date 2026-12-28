@@ -38,6 +38,32 @@ async fn trace(path: &std::path::Path, port: Option<u16>) -> Option<String> {
         .into(),
     )
 }
+async fn dns_answer() -> bool {
+    checks::powershell(r#"Clear-DnsClientCache
+    if(Resolve-DnsName example.com -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction SilentlyContinue | Where-Object IPAddress){'yes'}else{'no'}"#,"Zapret2QA").await.unwrap()=="yes"
+}
+async fn route_state() -> String {
+    checks::powershell(r#"$r=Get-NetRoute -PolicyStore ActiveStore | Where-Object {$_.InterfaceAlias -like 'Zapret2*' -and $_.DestinationPrefix -match '/[01]$'}
+    $v6=@($r|Where-Object AddressFamily -eq IPv6).Count
+    $v4=@($r|Where-Object AddressFamily -eq IPv4).Count
+    Write-Output "$v4/$v6""#,"Zapret2QA").await.unwrap()
+}
+async fn trace6(path: &std::path::Path) -> bool {
+    let out = command(path)
+        .args([
+            "-6",
+            "-sS",
+            "--max-time",
+            "6",
+            "--noproxy",
+            "*",
+            "http://[2606:4700:4700::1111]/cdn-cgi/trace",
+        ])
+        .output()
+        .await
+        .unwrap();
+    out.status.success() && out.stdout.ends_with(b"ip=mock\r\n")
+}
 #[tokio::test]
 #[ignore]
 async fn isolated_vm() {
@@ -53,6 +79,7 @@ async fn isolated_vm() {
     }
     let direct = trace(&a, None).await.expect("direct trace");
     let mut failed = 0;
+    assert!(dns_answer().await, "DNS baseline");
     for (engine, mode) in [
         ("sing", "system"),
         ("sing", "only"),
@@ -93,10 +120,27 @@ async fn isolated_vm() {
         let mut ready = wait_ready(&mut child, port).await.is_ok();
         ss.children.push(child);
         if ready && net.external() {
-            ready = net.start(&mut ss, ip).await.inspect_err(|e|eprintln!("QA error {e}")).is_ok();
-        }else if ready{ready=network::wait_interface("Zapret2Tunnel").await.inspect_err(|e|eprintln!("QA error {e}")).is_ok();
+            ready = net
+                .start(&mut ss, ip)
+                .await
+                .inspect_err(|e| eprintln!("QA error {e}"))
+                .is_ok();
+        } else if ready {
+            ready = network::wait_interface("Zapret2Tunnel")
+                .await
+                .inspect_err(|e| eprintln!("QA error {e}"))
+                .is_ok();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+        if mode == "system" {
+            let routes = route_state().await;
+            let ipv6 = trace6(&a).await;
+            let leak = dns_answer().await;
+            eprintln!("QA {engine} routes4/6={routes} ipv6_via_proxy={ipv6} dns_bypass={leak}");
+            if !ipv6 || leak {
+                failed += 1
+            }
+        }
         let (one, two) = tokio::join!(trace(&a, None), trace(&b, None));
         if engine == "sing" && mode == "system" {
             relay.abort();
@@ -109,7 +153,25 @@ async fn isolated_vm() {
                 failed += 1
             }
         }
+        if mode == "system" {
+            ss.children.last_mut().unwrap().kill().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let dead = ss.dead();
+            let after = route_state().await;
+            let direct_after = trace(&a, None).await.as_ref() == Some(&direct);
+            eprintln!("QA {engine} forced_exit={dead} routes4/6_after={after} direct_after={direct_after}");
+            if !dead || after != "0/0" {
+                failed += 1
+            }
+        }
         ss.stop().await;
+        if mode == "system" {
+            let dns = dns_answer().await;
+            eprintln!("QA {engine} DNS restored={dns}");
+            if !dns {
+                failed += 1
+            }
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let restored = trace(&a, None).await.as_ref() == Some(&direct);
         let classify = |v: Option<String>| match v {

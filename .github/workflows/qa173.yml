@@ -1,7 +1,7 @@
 name: Isolated VPN QA
 on:
   push:
-    branches: [qa/windows-vpn-174]
+    branches: [qa/tun-recovery]
 permissions:
   contents: read
 jobs:
