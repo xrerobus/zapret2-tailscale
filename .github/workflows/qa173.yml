@@ -1,32 +1,63 @@
-name: Isolated VPN QA
+name: Temporary exit validation
 on:
   push:
-    branches: [qa/tun-recovery]
-permissions:
-  contents: read
+    branches: [qa/exit-node-live]
+permissions: {}
 jobs:
-  verify:
+  exits:
     runs-on: windows-latest
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
         with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          cache-on-failure: true
-      - name: Compile
+          authkey: ${{ secrets.TS_QA_AUTHKEY }}
+          args: --shields-up --unattended
+          retry: 1
+          log-mode: quiet
+          use-cache: false
+      - name: Validate assigned exits
+        env:
+          NODES: ${{ secrets.TS_QA_NODES }}
         run: |
-          New-Item dist -ItemType Directory -Force
-          Set-Content dist/index.html '<html></html>'
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor --no-run
-      - name: Prepare
-        run: ./scripts/setup_tunnels.ps1
-      - name: Verify
-        timeout-minutes: 6
-        run: |
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor -- isolated_vm --ignored --nocapture
+          function Read-Egress([string]$url) {
+            $lines = curl.exe -fsS --noproxy '*' --max-time 8 $url 2>$null
+            if ($LASTEXITCODE) {return ''}
+            return [string]($lines | Where-Object { $_ -like 'ip=*' } | Select-Object -First 1)
+          }
+          $four='https://1.1.1.1/cdn-cgi/trace'
+          $six='https://[2606:4700:4700::1111]/cdn-cgi/trace'
+          $base=Read-Egress $four
+          $native=Read-Egress $six
+          if (!$base) {throw 'IPv4 baseline missing'}
+          Write-Host "QA native IPv6 $([bool]$native)"
+          $index=0
+          $failed=0
+          foreach($label in $env:NODES.Trim().Split(',')){
+            $index++
+            $status=tailscale status --json | ConvertFrom-Json
+            $peer=@($status.Peer.PSObject.Properties.Value | Where-Object {$_.HostName -eq $label -and $_.Online -and $_.ExitNodeOption})
+            if ($peer.Count -ne 1) {Write-Host "QA $index unavailable";$failed++;continue}
+            try {
+              $ip=$peer[0].TailscaleIPs[0]
+              tailscale set "--exit-node=$ip" *> $null
+              if ($LASTEXITCODE) {throw 'selection failed'}
+              Start-Sleep -Seconds 5
+              $exit=(tailscale status --json | ConvertFrom-Json).ExitNodeStatus
+              $selected=$exit.Online -and ($exit.ID -eq $peer[0].ID)
+              $out=Read-Egress $four
+              $changed=$out -and ($out -ne $base)
+              $via6=Read-Egress $six
+              $same6=$native -and ($native -eq $via6)
+              Clear-DnsClientCache
+              $dns=[bool](Resolve-DnsName example.com -Type A -DnsOnly -QuickTimeout -ErrorAction SilentlyContinue | Where-Object IPAddress)
+              Write-Host "QA $index selected=$selected changed=$changed DNS=$dns IPv6=$([bool]$via6) sameNative6=$same6"
+              if(!$selected -or !$changed -or !$dns -or $same6){$failed++}
+            } finally {
+              tailscale set --exit-node= *> $null
+              Start-Sleep -Seconds 3
+              $restored=((Read-Egress $four) -eq $base) -and !(tailscale status --json | ConvertFrom-Json).ExitNodeStatus
+              Write-Host "QA $index restored=$restored"
+              if(!$restored){throw 'exit cleanup failed'}
+            }
+          }
+          if($failed){throw 'Failed checks'}
