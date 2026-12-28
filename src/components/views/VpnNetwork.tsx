@@ -14,7 +14,7 @@ type Props = {net:Network; update:(patch:Partial<Network>)=>void; locked:boolean
 export function Connection({net,update,locked}:Props){
   const {language}=useI18n();
   const proxy={ru:"Прокси",uk:"Проксі",en:"Proxy"}[language];
-  return <select className="t-input" aria-label="VPN" disabled={locked} value={net.engine} onChange={e=>update({engine:e.target.value,protect:e.target.value==="sing"&&net.protect})}>
+  return <select className="t-input" aria-label="VPN" disabled={locked} value={net.engine} onChange={e=>update({engine:e.target.value,protect:e.target.value!=="proxy"&&net.protect})}>
     <option value="proxy">{proxy} · {net.http?"SOCKS5 / HTTP":"SOCKS5"}</option>
     <optgroup label="TUN">
       <option value="xray">Xray TUN</option>
@@ -37,7 +37,7 @@ export function NetworkFields({net,update,locked}:Props){
       <Connection net={net} update={update} locked={locked}/>
       <label>127.0.0.1 · SOCKS5<input className="t-input" type="number" min={1} max={65535} value={net.port||""} onChange={e=>update({port:+e.target.value})}/></label>
       {toggle("reconnect",t("Автопереподключение · проверка через gstatic.com каждые 30 с (IPv4 для TUN)","Перезапуск транспорту при збої (IPv4 для TUN)","Restart failed transport (IPv4 for TUN)"))}
-      {sing&&<><label><input type="checkbox" disabled={!net.protect && (net.lan || !!net.exclusions.trim() || !!net.domains.trim() || !!net.processes.trim())} checked={net.protect} onChange={e=>update(e.target.checked?{protect:true,strict:true,ipv6:true,localDns:false}:{protect:false})}/>Kill Switch · sing-box</label><small>{t("Блокирует прямые подключения при сбое TUN до отключения VPN или выхода из приложения. Нужен IPv4 сервера. Уберите прямые маршруты и отключите доступ к локальной сети.","Блокує прямі з’єднання після збою TUN до вимкнення VPN або виходу з програми. Потрібна IPv4 сервера. Вимкніть прямі маршрути та доступ до локальної мережі.","Blocks direct connections on TUN failure until VPN disconnect or app exit. Requires a server IPv4 and no bypass rules or LAN access.")}</small></>}
+      {!proxy&&<><label><input type="checkbox" disabled={!net.protect && (net.lan || !!net.exclusions.trim() || !!net.domains.trim() || !!net.processes.trim())} checked={net.protect} onChange={e=>update(e.target.checked?{protect:true,strict:true,ipv6:true,localDns:false}:{protect:false})}/>Kill Switch</label><small>{t("После аварии окна блокировка действует ещё 60 с. Блокирует прямые подключения при сбое TUN до отключения VPN или выхода из приложения. Нужен IPv4 сервера. Уберите прямые маршруты и отключите доступ к локальной сети.","Після аварії вікна захист діє ще 60 с. Блокує прямі з’єднання після збою TUN до вимкнення VPN або виходу з програми. Потрібна IPv4 сервера. Вимкніть прямі маршрути та доступ до локальної мережі.","Protection lasts 60 s after a GUI crash. Blocks direct connections on TUN failure until VPN disconnect or app exit. Requires a server IPv4 and no bypass rules or LAN access.")}</small></>}
       {toggle("http",t("Принимать также HTTP-прокси","Також приймати HTTP-проксі","Enable HTTP proxy on this port"))}
       {(proxy||sing||net.exclusions)&&<label>{t("Напрямую","Напряму","Bypass")} · IP / CIDR<input className="t-input" placeholder="192.168.0.0/16" disabled={net.protect} value={net.exclusions} onChange={e=>update({exclusions:e.target.value})}/></label>}
       {(proxy||sing)&&toggle("lan",t("Локальная сеть напрямую","Локальна мережа напряму","Bypass local networks"))}
@@ -59,7 +59,7 @@ export function NetworkFields({net,update,locked}:Props){
     </fieldset>
     <details><summary>{t("Подписки и профили","Підписки та профілі","Subscriptions and profiles")}</summary>
       <fieldset>
-        <label>User-Agent<input className="t-input" placeholder="zapret2-gui/1.7.3" value={net.agent} onChange={e=>update({agent:e.target.value})}/></label>
+        <label>User-Agent<input className="t-input" placeholder="zapret2-gui/1.7.4" value={net.agent} onChange={e=>update({agent:e.target.value})}/></label>
         <label>{t("Таймаут загрузки, с","Час очікування, с","Download timeout, s")}<input type="number" className="t-input" min={1} max={120} value={net.timeout} onChange={e=>update({timeout:Math.max(1,Math.min(120,Math.trunc(+e.target.value)))})}/></label>
         <label><input type="checkbox" checked={net.proxy} onChange={e=>update({proxy:e.target.checked})}/>{t("Загружать через активный VPN","Завантажувати через активний VPN","Download through active VPN")}</label>
         <label>{t("Порядок","Порядок","Order")}<select className="t-input" value={net.sort} onChange={e=>update({sort:e.target.value})}>

@@ -6,9 +6,9 @@
 #include <fwpmu.h>
 
 // The filtering engine removes the entire session on handle or process exit.
-extern "C" DWORD vpn_guard_open(HANDLE *out, UINT32 endpoint) {
+extern "C" DWORD vpn_guard_open(HANDLE *out, UINT32 endpoint, UINT32 engine) {
     NET_LUID luid{};
-    DWORD err = ConvertInterfaceAliasToLuid(endpoint ? L"Zapret2Tunnel" : L"Zapret2Proxy", &luid);
+    DWORD err = ConvertInterfaceAliasToLuid(engine == 1 ? L"Zapret2Tunnel" : engine == 2 ? L"Zapret2Xray" : L"Zapret2Proxy", &luid);
     if (err) return err;
     FWPM_SESSION0 session{};
     session.flags = FWPM_SESSION_FLAG_DYNAMIC;

@@ -41,13 +41,12 @@ impl Network {
             && (!tun
                 || self.lan
                 || !self.exclusions.is_empty()
-                || self.engine != "sing"
                 || !self.ipv6
                 || !self.strict
                 || self.local_dns)
         {
             return Err(
-                "Kill Switch требует sing-box, IPv6, строгую маршрутизацию и удалённый DNS".into(),
+                "Kill Switch требует IPv6, строгую маршрутизацию и удалённый DNS".into(),
             );
         }
         if self.external() && (self.lan || self.local_dns || !self.exclusions.is_empty()) {
@@ -153,8 +152,8 @@ impl Network {
         }
         ss.children.push(child);
         wait_interface(name).await?;
+        if self.protect || !xray { ss.guard(self.protect.then_some(ip), &self.engine)?; }
         if !xray {
-            ss.guard(None)?;
             if self.ipv6 {
                 super::checks::powershell(r#"
                 $ErrorActionPreference='Stop'

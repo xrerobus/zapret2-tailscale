@@ -17,7 +17,7 @@ export const ru: Translations = {
   },
   header: {
     title: "zapret2",
-    version: "v1.7.3",
+    version: "v1.7.4",
     subtitle: "Служба обхода блокировок WFP & WinDivert",
     adminReady: "Администратор (WFP готов)",
     adminRequired: "Требуются права админа (Нажмите)",

@@ -148,6 +148,11 @@ const ADDITIONAL_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,ms
 
 #[tokio::main]
 async fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--vpn-guard")) {
+        tunnels::guard_worker();
+        return;
+    }
     // Update helper mode: the staged binary performs the install swap
     // after the GUI that handed off has exited (see
     // platform::windows::updater::run_update_helper). Must run before
@@ -626,6 +631,7 @@ async fn main() {
             commands::get_system_status,
             commands::get_supervisor_status,
             commands::get_tailscale_status,
+            vpn::exit_diagnostics,
             commands::tailscale_up,
             commands::tailscale_down,
             commands::tailscale_logout,

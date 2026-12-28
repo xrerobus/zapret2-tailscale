@@ -105,7 +105,7 @@ async fn isolated_vm() {
     ] {
         let mut ss = Session::new().unwrap();
         let port = available(0).unwrap();
-        let protect = engine == "sing" && mode == "system";
+        let protect = mode == "system";
         let net:network::Network=serde_json::from_value(json!({"protect":protect,"engine":engine,"port":port,"mtu":1500,"stack":"mixed","localDns":false,"dns":"1.1.1.1","ipv6":true,"strict":true,"lan":false,"sniff":true,"exclusions":[],"http":true})).unwrap();
         let mut cfg = config(socks(endpoint), !net.external(), port, None, vec![], vec![]);
         net.configure(&mut cfg);
@@ -148,8 +148,8 @@ async fn isolated_vm() {
                 .is_ok();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if ready && protect {
-            ss.guard(Some(ip)).unwrap();
+        if ready && protect && engine == "sing" {
+            ss.guard(Some(ip), engine).unwrap();
         }
         if mode == "system" {
             let routes = route_state().await;
@@ -185,9 +185,18 @@ async fn isolated_vm() {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let dead = ss.dead();
             let after = route_state().await;
+            if engine == "sing" && ready {
+                ss.simulate_owner_loss();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(trace(&a, None).await.is_none());
+                eprintln!("QA guard survived owner EOF");
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                assert!(trace(&a, None).await.as_ref() == Some(&direct));
+                eprintln!("QA grace expired");
+            }
             let direct_after = trace(&a, None).await.as_ref() == Some(&direct);
             eprintln!("QA {engine} forced_exit={dead} routes4/6_after={after} direct_after={direct_after}");
-            if !dead || after != "0/0" || (protect && direct_after) {
+            if !dead || after != "0/0" || (protect && engine != "sing" && direct_after) {
                 failed += 1
             }
         }

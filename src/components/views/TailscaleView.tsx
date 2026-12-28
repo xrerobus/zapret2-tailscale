@@ -440,6 +440,22 @@ export const TailscaleView: React.FC = () => {
     }
   }, [draft, status?.prefs, ts, fail]);
 
+  const [health,setHealth] = useState<boolean[] | null>(null);
+  const exitId = status?.exit_node?.id;
+  const online = status?.exit_node?.online;
+  useEffect(() => {
+    setHealth(null);
+    if (!exitId || !online) return;
+    let cancelled = false;
+    const check = () => {
+      void invoke<boolean[]>("exit_diagnostics").then(v => {
+        if (!cancelled) setHealth(v);
+      }).catch(() => { if (!cancelled) setHealth(null); });
+    };
+    const first = window.setTimeout(check, 2500);
+    const timer = window.setInterval(check, 60000);
+    return () => { cancelled = true; window.clearTimeout(first); window.clearInterval(timer); };
+  },[exitId,online]);
   const guard = status?.guard;
   const guardActive = !!guard && (guard.exit_node_active || guard.paused);
   const prefs = status?.prefs ?? null;
@@ -498,6 +514,14 @@ export const TailscaleView: React.FC = () => {
         </div>
       )}
 
+      {exitId && <div className="rounded-card border p-3 text-xs" role="status">
+        <strong>Exit Node · {status?.exit_node?.name} · {online ? ts.online : ts.offline}</strong>
+        <div className="flex gap-4 mt-2">{["IPv4","IPv6","DNS"].map((item,i) =>
+          <span key={item} className={!health ? "text-ink4" : health[i] ? "text-success" : "text-warn"}>
+            {item} {health ? (health[i] ? "✓" : "×") : "—"}
+          </span>)}</div>
+        <div className="text-ink4 mt-1">Cloudflare HTTPS · DNS example.com</div>
+      </div>}
       {guardActive && (
         <div className="flex items-start gap-3 rounded-card border border-warnline bg-warnwash p-4 text-xs text-ink2 leading-relaxed">
           <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-warn" />

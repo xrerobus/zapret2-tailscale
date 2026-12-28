@@ -224,3 +224,20 @@ mod tests {
         }
     }
 }
+
+#[tauri::command]
+pub async fn exit_diagnostics() -> [bool; 3] {
+    async fn probe(ip: &str) -> bool {
+        let url = format!("https://{ip}/cdn-cgi/trace");
+        let Ok(client) = reqwest::Client::builder().no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(6)).build() else { return false };
+        let Ok(response) = client.get(url).send().await else { return false };
+        response.status().is_success() && response.text().await.is_ok_and(|s|
+            s.lines().any(|l| l.strip_prefix("ip=").and_then(|v|v.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|addr|addr.is_ipv6() == ip.starts_with('['))))
+    }
+    let (a,b,d) = tokio::join!(probe("1.1.1.1"),probe("[2606:4700:4700::1111]"),
+        tokio::time::timeout(Duration::from_secs(6),tokio::net::lookup_host(("example.com",443))));
+    [a,b,d.is_ok_and(|r| r.is_ok_and(|mut it| it.next().is_some()))]
+}

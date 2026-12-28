@@ -145,17 +145,50 @@ use serde_json::{json, Value};
 pub fn core() -> Option<PathBuf> {
     binary("sing-box/sing-box-1.14.11-lx.61-windows-amd64/sing-box.exe")
 }
+#[cfg(windows)]
 #[link(name = "vpn_guard", kind = "static")]
 #[link(name = "fwpuclnt")]
 #[link(name = "iphlpapi")]
 extern "C" {
-    fn vpn_guard_open(handle: *mut usize, endpoint: u32) -> u32;
+    fn vpn_guard_open(handle: *mut usize, endpoint: u32, engine: u32) -> u32;
     fn vpn_guard_close(handle: usize);
 }
-struct Guard(usize);
+
+#[cfg(windows)]
+pub fn guard_worker() {
+    use std::io::{Read, Write};
+    let mut request = [0; 5];
+    let mut input = std::io::stdin().lock();
+    if input.read_exact(&mut request).is_err() || !(1..=3).contains(&request[4]) { return; }
+    let endpoint = u32::from_be_bytes(request[..4].try_into().unwrap());
+    let mut handle = 0;
+    let status = unsafe { vpn_guard_open(&mut handle, endpoint, request[4] as u32) };
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "WFP={status}").and_then(|_| out.flush()).is_ok() && status == 0 {
+        // EOF without a normal shutdown byte means the owner disappeared.
+        if input.read_exact(&mut [0]).is_err() && endpoint != 0 {
+            std::thread::sleep(Duration::from_secs(if cfg!(test) { 8 } else { 60 }));
+        }
+    }
+    if status == 0 { unsafe { vpn_guard_close(handle) } }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore]
+fn guard_subprocess() { guard_worker(); }
+
+struct Guard(std::process::Child);
 impl Drop for Guard {
     fn drop(&mut self) {
-        unsafe { vpn_guard_close(self.0) }
+        use std::io::Write;
+        if let Some(mut pipe) = self.0.stdin.take() { let _ = pipe.write_all(&[1]); }
+        for _ in 0..50 {
+            if matches!(self.0.try_wait(), Ok(Some(_))) { return; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -180,21 +213,44 @@ impl Session {
             port: 0,
         })
     }
-    pub fn guard(&mut self, endpoint: Option<std::net::Ipv4Addr>) -> Result<(), String> {
-        let mut handle = 0;
-        if endpoint.is_some_and(|ip| ip.is_unspecified()) {
-            return Err("Укажите IPv4 сервера".into());
+    pub fn guard(&mut self, endpoint: Option<std::net::Ipv4Addr>, engine: &str) -> Result<(), String> {
+        use std::io::{Write, BufRead};
+        let id = match engine { "sing"=>1, "xray"=>2, "tun2proxy"=>3, _=>return Err("TUN".into()) };
+        if endpoint.is_some_and(|ip| ip.is_unspecified()) { return Err("Укажите IPv4 сервера".into()); }
+        let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e|e.to_string())?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
         }
-        let status = unsafe { vpn_guard_open(&mut handle, endpoint.map(u32::from).unwrap_or_default()) };
-        if status != 0 {
-            return Err(format!("Windows Filtering Platform: {status:#x}"));
-        }
-        self.guard = Some(Guard(handle));
+        if cfg!(test) { cmd.args(["--exact","tunnels::guard_subprocess","--ignored","--nocapture"]); }
+        else { cmd.arg("--vpn-guard"); }
+        let mut guard = Guard(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e|e.to_string())?);
+        let mut request = endpoint.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED).octets().to_vec();
+        request.push(id);
+        guard.0.stdin.as_mut().unwrap().write_all(&request).map_err(|e|e.to_string())?;
+        let reader = std::io::BufReader::new(guard.0.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some((_, code)) = line.split_once("WFP=") {
+                    let _ = tx.send(code.to_owned());
+                    break;
+                }
+            }
+        });
+        let code = rx.recv_timeout(Duration::from_secs(10)).map_err(|_|"Нет ответа от защиты WFP")?;
+        if code != "0" { return Err(format!("Windows Filtering Platform: {code}")); }
+        self.guard = Some(guard);
         self.protected = endpoint.is_some();
         Ok(())
     }
+    #[cfg(test)]
+    pub fn simulate_owner_loss(&mut self) {
+        self.guard.as_mut().unwrap().0.stdin.take();
+    }
     pub fn dead(&mut self) -> bool {
-        self.children
+        self.guard.as_mut().is_some_and(|g| !matches!(g.0.try_wait(), Ok(None))) || self.children
             .iter_mut()
             .any(|c| !matches!(c.try_wait(), Ok(None)))
     }

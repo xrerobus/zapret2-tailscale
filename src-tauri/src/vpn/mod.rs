@@ -241,7 +241,7 @@ async fn subscription(
                 opts.agent
                     .clone()
                     .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "zapret2-gui/1.7.3".into()),
+                    .unwrap_or_else(|| "zapret2-gui/1.7.4".into()),
             )
             .timeout(Duration::from_secs(
                 opts.timeout.unwrap_or(15).clamp(1, 120),
@@ -471,8 +471,8 @@ pub async fn vpn_connect(
         cfg["route"]["find_process"] = json!(true);
         api_handle = Some(manager::api(&mut cfg)?);
         ss.sing(&state, &mut rev, cfg, tun, port).await?;
-        if network.as_ref().is_some_and(|n| n.protect) {
-            ss.guard(Some(bypass.ok_or("Нет IPv4 сервера")?))?;
+        if !external && network.as_ref().is_some_and(|n| n.protect) {
+            ss.guard(Some(bypass.ok_or("Нет IPv4 сервера")?), "sing")?;
         }
         if let (Some(net), Some(ip)) = (&network, endpoint) {
             net.start(&mut ss, ip).await?;
