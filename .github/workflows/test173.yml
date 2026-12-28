@@ -1,0 +1,24 @@
+name: Check staged 1.7.3 installer
+on:
+  push:
+    branches: [qa/installer-173]
+permissions:
+  contents: write
+jobs:
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and verify candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.7.3 --pattern "*-setup.exe" --repo xrerobus/zapret2-tailscale
+          if ($LASTEXITCODE) {throw 'download'}
+          if((Get-FileHash zapret2-v1.7.3-windows-x64-setup.exe).Hash -ne '51046eedff69db4f07ea1b5d9a102cc157f41d692499db3827e8f9863aef05fc'){throw 'digest'}
+      - name: Install upgrade backup uninstall
+        run: ./scripts/test_installer.ps1 -SetupPath ./zapret2-v1.7.3-windows-x64-setup.exe
+
