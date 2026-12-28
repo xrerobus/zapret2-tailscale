@@ -292,6 +292,7 @@ export function useAutoTune({
     id: string;
   } | null>(null);
   const [probeResults, setProbeResults] = useState<StrategyProbeResult[] | null>(null);
+  const [baseline,setBaseline]=useState<StrategyProbeResult>();
   // Keep the measured goal with the results, even if the launch selector changes.
   const [runGoal, setRunGoal] = useState<AutoTuneGoal>(goal);
   // Phase-1 screens: kept for the classifier gate when phase 2 is
@@ -406,6 +407,7 @@ export function useAutoTune({
     setIsAutoTuning(true);
     setRunGoal(goal);
     setProbeResults(null);
+    setBaseline(undefined);
     setScreenResults(null);
     setClassifierBusy(false);
     setIsAutoTuneModalOpen(true);
@@ -467,9 +469,18 @@ export function useAutoTune({
       }
     };
     try {
+      if (runningPreset(initial) && initial.active_strategy && await canContinue()) {
+        const id=initial.active_strategy;
+        setAutoTuneProgress({phase:'final',index:1,total:1,id});
+        probedAny=true;
+        const perfect=await confirmCandidate(id,true);
+        setBaseline(results[0]);
+        earlyWinner=perfect&&fastModeRef.current;
+        candidates=candidates.filter(key=>key!==id);
+      }
       // Screen both services. Quick mode may confirm an early candidate
       // immediately; otherwise, rank the complete pool for phase 2.
-      for (let i = 0; i < candidates.length; i++) {
+      for (let i = 0; !aborted && !earlyWinner && i < candidates.length; i++) {
         if (!await canContinue()) {
           aborted = true;
           break;
@@ -679,6 +690,17 @@ export function useAutoTune({
             ) : (
               <>
                 <div className="mt-3 text-xs text-ink3">{t.diagnostics.autoTuneDesc}</div>
+                {autoTuneWinner&&<div className="mt-3 rounded-panel bg-cardin p-3 text-xs">
+                  <div className="grid grid-cols-3 gap-2 font-semibold">
+                    <span/>{({ru:'Было',uk:'Було',en:'Before'})[language]}<span>{({ru:'Лучший тест',uk:'Кращий тест',en:'Best test'})[language]}</span>
+                  </div>
+                  {(['youtube_status','discord_status','voice_status'] as const).map((field,index)=>
+                    <div className="mt-2 grid grid-cols-3 gap-2" key={field}>
+                      <span>{['YouTube','Discord',t.dashboard.svcVoice][index]}</span>
+                      <span>{baseline&&measured(baseline)?<ProbeStatusBadge status={baseline[field]}/>:'—'}</span>
+                      <span><ProbeStatusBadge status={autoTuneWinner[field]}/></span>
+                    </div>)}
+                </div>}
                 {!!duoAttempts.length && <div role="status" className="mt-3 rounded-panel border border-line bg-cardin p-3 text-xs text-ink2">
                   <Sparkles className="mr-1 inline text-sun2" size={14}/>
                   {duoAttempts.some(r => confirmsGoal(r,'all'))

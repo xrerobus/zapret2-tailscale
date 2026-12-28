@@ -1,4 +1,5 @@
 import { loadOptions, VpnOptions } from "./VpnOptions";
+import { TrafficSummary } from "../ConnectionCenter";
 import { useCallback, useEffect, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Shield, Trash2, Upload, Settings2, X } from "lucide-react";
@@ -8,7 +9,10 @@ import "./vpn.css";
 import { Connection, NetworkFields, readNetwork } from "./VpnNetwork";
 
 type Group={proxy:boolean;name:string;key:string;updated:number;remaining?:number;expires?:number;auto:boolean};
-type Status = { domains: string[]; processes: string[]; profiles: { kind: string; name: string; group?:Group }[]; active: number | null; port: number | null; tun: boolean; error?: string };
+type Status = { domains: string[]; processes: string[]; profiles: { uid:string; kind: string; name: string; group?:Group }[]; active: number | null; port: number | null; tun: boolean; error?: string };
+function savedIds(key:string):string[]{
+  try {const ids=JSON.parse(localStorage.getItem('vpn.'+key)??'[]');return Array.isArray(ids)?ids:[];}catch{return [];}
+}
 const parts = (s: string) => s.split(/[,;\n]/).map(v => v.trim()).filter(Boolean);
 const labels = {
   ru: ["Импорт", "Ссылка, HTTPS-подписка, base64, .conf или JSON", "Файл", "Подключить", "Отключить", "Напрямую", "Домены", "Процессы", "Профили", "Удалить профиль?", "Добавлено", "Ключи хранятся локально в data/vpn. Системный прокси не меняется.", "TUN приостановит zapret2. Требуются права администратора."],
@@ -19,6 +23,15 @@ export default function VpnView() {
   const { language } = useI18n();
   const l = labels[language];
   const [status, setStatus] = useState<Status>();
+  const [stars,setStars]=useState(()=>savedIds('stars'));
+  const [recent,setRecent]=useState(()=>savedIds('recent'));
+  const [list,setList]=useState('all');
+  const [query,search]=useState('');
+  const tr=(ru:string,uk:string,en:string)=>({ru,uk,en})[language];
+  const saveIds=(key:string,ids:string[])=>{
+    try {localStorage.setItem('vpn.'+key,JSON.stringify(ids));}catch{setError('Local storage');}
+    if(key==='stars')setStars(ids);else setRecent(ids);
+  };
   const [group,setGroup]=useState("");
   const [filter,setFilter]=useState("");
   const [testing,setTesting]=useState(false);
@@ -95,17 +108,42 @@ export default function VpnView() {
   }[language];
   const external=["xray","tun2proxy"].includes(net.engine);
   const incompatible=external&&!!(parts(domains).length||parts(processes).length||parts(net.exclusions).length||options.apps.mode!=="system"||options.apps.blocked.length);
-  const visible=(status?.profiles??[]).map((p,id)=>({p,id})).filter(({p})=>!filter||p.group?.key===filter);
+  const visible=(status?.profiles??[]).map((p,id)=>({p,id})).filter(({p})=>
+    (!filter||p.group?.key===filter) && (list==='all'||(list==='stars'?stars:recent).includes(p.uid))
+    && [p.name,p.kind,p.group?.name].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
   const groups=Array.from(new Map((status?.profiles??[]).flatMap(p=>p.group?[[p.group.key,p.group] as const]:[])).values());
-  const manage=(action:string,key?:string)=>run(async()=>{await invoke("vpn_manage",{action,key});cancel();if(action==="remove"||action==="clear")setFilter("");if(action==="clear"){for(const k of ["vpn.network.v1","vpn.options.v1"])localStorage.removeItem(k);setNet(readNetwork());setOptions(loadOptions());setGroup("");setText("");setReport("");}});
-  const connect=(id:number)=>invoke("vpn_connect",{id,tun,domains:parts(domains),processes:parts(processes),apps:options.apps,network:{...net,exclusions:parts(net.exclusions),localDns:net.engine==="sing"&&net.localDns,lan:!external&&net.lan}});
+  const manage=(action:string,key?:string)=>run(async()=>{
+    await invoke("vpn_manage",{action,key});cancel();
+    if(action==="remove"||action==="clear")setFilter("");
+    if(action==="clear"){
+      for(const k of ["vpn.network.v1","vpn.options.v1","vpn.stars","vpn.recent","vpn.usage.v1"])localStorage.removeItem(k);
+      setStars([]);setRecent([]);setList("all");search("");
+      window.dispatchEvent(new Event('vpn-usage'));
+      setNet(readNetwork());setOptions(loadOptions());setGroup("");setText("");setReport("");
+    }
+  });
+  const connect=async(id:number)=>{
+    const uid=status?.profiles[id]?.uid;
+    await invoke("vpn_connect",{id,tun,domains:parts(domains),processes:parts(processes),apps:options.apps,network:{...net,exclusions:parts(net.exclusions),localDns:net.engine==="sing"&&net.localDns,lan:!external&&net.lan}});
+    if(uid)saveIds('recent',[uid,...recent.filter(k=>k!==uid)].slice(0,20));
+  };
+  const stop=async()=>{
+    if(status?.error?.includes('Kill Switch')&&!window.confirm(tr('Снять блокировку и разрешить прямой выход?','Дозволити пряме з’єднання?','Release protection and allow direct traffic?')))return false;
+    await invoke('vpn_stop');
+    return true;
+  };
   const mode = active ? status?.tun : tun;
   return <div className="warp-view vpn-view">
     <header className="warp-head">
       <div className="warp-head-title"><Shield size={20}/><h1>VPN</h1></div>
-      {active && <button className="t-btn t-btn-danger" disabled={busy} onClick={() => {cancel();void run(()=>invoke("vpn_stop"));}}>{l[4]}</button>}
+      {active && <button className="t-btn t-btn-danger" disabled={busy} onClick={() => {cancel();void run(stop);}}>{l[4]}</button>}
     </header>
     {(error || status?.error) && <div role="alert" className="warp-err">{error || status?.error}</div>}
+    {status?.error&&status.active!=null&&<button className="t-btn t-btn-primary" disabled={busy||testing}
+      onClick={()=>run(async()=>{if(await stop())await connect(status.active!);})}>
+      {tr('Переподключиться','Перепідключитися','Reconnect')}
+    </button>}
+    <TrafficSummary/>
     <section className="t-card warp-card">
       {/^https?:/.test(text.trim())&&<input className="t-input" autoComplete="off" placeholder="Название группы подписки" value={group} onChange={e=>setGroup(e.target.value)}/>}
       <textarea className="t-input" rows={3} value={text} placeholder={l[1]} spellCheck={false} autoComplete="off" disabled={busy} onChange={e => setText(e.target.value)}/>
@@ -162,12 +200,20 @@ export default function VpnView() {
       {groups.length>0&&<div className="space-y-2"><button className="t-btn t-btn-ghost" onClick={()=>setFilter("")}>Все группы</button>{groups.map(g=><div key={g.key} className="warp-actions items-center"><button className={filter===g.key?"t-btn t-btn-accent-soft":"t-btn t-btn-ghost"} onClick={()=>setFilter(g.key)}>{g.name}</button><small>{g.remaining!=null&&"Осталось "+(g.remaining/1073741824).toFixed(2)+" GiB · "}{!!g.expires&&"до "+new Date(g.expires*1000).toLocaleDateString()}</small><button className="t-btn t-btn-ghost" disabled={busy||testing||(g.proxy?!active:active)} title={g.proxy?"Через подключённый VPN":"Напрямую"} onClick={()=>{if(!g.proxy||window.confirm("Скачать через VPN и отключить его перед заменой серверов?"))void manage("refresh",g.key);}}>Обновить</button><button className="t-btn t-btn-ghost" disabled={busy||active||g.proxy} onClick={()=>manage("auto",g.key)}>Авто · {g.auto?"24 ч":"выкл"}</button><button className="t-btn t-btn-ghost" disabled={busy||testing||active} aria-label="Удалить группу" onClick={()=>window.confirm("Удалить группу "+g.name+"?")&&manage("remove",g.key)}><Trash2 size={14}/></button></div>)}</div>}
       <h2 className="warp-section-title">{l[8]} · {status?.profiles.length ?? 0}</h2>
       <div className="warp-actions">{testing?<button className="t-btn t-btn-ghost" onClick={cancel}>Отменить проверку</button>:<><button className="t-btn t-btn-ghost" disabled={busy||!visible.length} onClick={()=>scan(false)}>Проверить все · {options.probe.kind}</button><button className="t-btn t-btn-primary" disabled={active||busy||incompatible||!visible.length} onClick={()=>scan(true)}>Быстрейший · GET</button></>}</div>
-      {visible.sort((a,b)=>net.sort==="name"?a.p.name.localeCompare(b.p.name):net.sort==="ping"?latency(a.id)-latency(b.id):a.id-b.id).map(({p,id}) => <div key={id} className="vpn-row">
-        <strong>{p.kind}</strong><span title={p.name}>{p.group?.name&&p.group.name+" · "}{p.name}</span>
+      <div className="flex flex-wrap gap-2">
+        <input type="search" className="t-input flex-1 min-w-32" placeholder={tr('Найти сервер','Знайти сервер','Find server')} value={query} onChange={e=>search(e.target.value)}/>
+        {(['all','stars','recent'] as const).map((k,i)=><button type="button" key={k} aria-pressed={list===k} className={'t-btn '+(list===k?'t-btn-primary':'t-btn-ghost')} onClick={()=>setList(k)}>
+          {[tr('Все','Усі','All'),tr('★ Избранные','★ Обрані','★ Favourites'),tr('Недавние','Нещодавні','Recent')][i]}
+        </button>)}
+      </div>
+      {!visible.length&&<p className="text-xs text-ink4">{tr('Нет подходящих профилей','Немає відповідних профілів','No matching profiles')}</p>}
+      {visible.sort((a,b)=>list==='recent'?recent.indexOf(a.p.uid)-recent.indexOf(b.p.uid):net.sort==="name"?a.p.name.localeCompare(b.p.name):net.sort==="ping"?latency(a.id)-latency(b.id):a.id-b.id).map(({p,id}) => <div key={id} className="vpn-row">
+        <strong><button aria-pressed={stars.includes(p.uid)} aria-label={tr('Избранное','Обране','Favourite')+' '+p.name} className="text-lg cursor-pointer mr-2"
+          onClick={()=>saveIds('stars',stars.includes(p.uid)?stars.filter(k=>k!==p.uid):[p.uid,...stars])}>{stars.includes(p.uid)?'★':'☆'}</button>{p.kind}</strong><span title={p.name}>{p.group?.name&&p.group.name+" · "}{p.name}</span>
         <button className="t-btn t-btn-ghost" title={errors[id]} disabled={busy||testing} onClick={()=>scan(false,id)}>{options.probe.kind} {ping[id] ?? "↻"}</button>
         {p.kind === "MTProto" ? <button className="t-btn t-btn-primary" disabled={busy} onClick={() => run(() => invoke("vpn_telegram", { id }))}>Telegram ↗</button> :
         <button className="t-btn t-btn-primary" disabled={busy || (!active&&(testing||incompatible)) || (active && status?.active !== id)} onClick={() => run(() =>
-          active ? invoke("vpn_stop") : connect(id)
+          active ? stop() : connect(id)
         )}>{status?.active === id ? l[4] : l[3]}</button>}
         <button aria-label={l[9]} className="t-btn t-btn-ghost" disabled={busy || active || testing} onClick={() => {
           if (window.confirm(l[9])) void run(async () => { await invoke("vpn_remove", { id }); setPing({}); setErrors({}); });

@@ -38,7 +38,8 @@ import { ExpertJump, type ExpertDestination } from './components/ExpertNav';
 import { readLayout } from './components/ExpertLayout';
 import { AlertCircle, CheckCircle2, ShieldAlert, X } from "lucide-react";
 import { useI18n } from "./i18n";
-import { SeasonProvider, SeasonalArt } from "./components/Seasons";
+import { SeasonProvider } from "./components/Seasons";
+import { ConnectionCenter } from "./components/ConnectionCenter";
 import { formatErrorMessage } from "./utils/error";
 import { notifyUser, setNotificationsEnabled } from "./utils/notify";
 import {
@@ -1348,7 +1349,6 @@ export const App: React.FC = () => {
 
       {/* Main Content Area — floating panel */}
       <div className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        <SeasonalArt/>
         {/* Top Header Bar */}
         <div className="relative z-50">
           <TopBar
@@ -1378,6 +1378,7 @@ export const App: React.FC = () => {
           className="app-view relative z-10 flex-1 overflow-y-auto space-y-4"
         >
           <ErrorBoundary key={activeTab} label={activeTab}>
+          <ConnectionCenter status={status} tab={activeTab} go={setActiveTab}/>
           {/* Conflicting Software Warning Banner */}
           <ConflictBanner
             conflicts={conflicts}
@@ -1501,6 +1502,7 @@ export const App: React.FC = () => {
 
           {activeTab === "settings" && (
             <SettingsView
+              navigate={setActiveTab}
               expertMode={expertMode}
               onExpertModeChange={handleExpertModeChange}
               isElevated={isElevated}

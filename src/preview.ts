@@ -218,6 +218,10 @@ mockIPC(async (command, payload) => {
       return through;
     }
     case 'list_strategies': return strategies;
+    case 'vpn_status': return {profiles:[{uid:'demo1',kind:'VLESS',name:'Demo · Helsinki'},{uid:'demo2',kind:'AWG',name:'Demo · Berlin'}],active:null,tun:false,port:null,domains:[],processes:[]};
+    case 'vpn_totals': return null;
+    case 'warp_usque_status': return {state:'stopped',mode:'socks5',registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080};
+    case 'exit_diagnostics': return [true,false,true];
     case 'list_domain_files': case 'read_domain_list': return [];
     case 'get_app_split_config': return { mode: 'disabled', apps: [] };
     case 'list_running_apps': return [{ name: 'Demo', path: 'C:\\Demo\\demo.exe', pid: 1 }];

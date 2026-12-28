@@ -1,4 +1,5 @@
 import React from "react";
+import {SeasonalArt} from "./Seasons";
 import { ThemeDef } from "../utils/theme";
 
 /** Tiny landscape preview of a theme: its night sky, horizon and sun. */
@@ -37,6 +38,7 @@ export const ThemeSwatch: React.FC<{ def: ThemeDef; className?: string; risen?: 
         <path d="M0 38l17 4 9-2 24 9h31l16-7 8 1 15-6v27H0Z" fill={def.preview.bg}/>
         <path d="M0 49h120M46 52h24m3 0h8m-26 4h15m-11 4h7" stroke={c2} opacity=".7"/>
       </svg>
+      <SeasonalArt hero/>
       <span className="absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-white/[0.06]" />
     </span>
   );

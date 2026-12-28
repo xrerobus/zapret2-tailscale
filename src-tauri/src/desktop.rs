@@ -713,6 +713,7 @@ async fn main() {
             vpn::vpn_manage,
             vpn::vpn_diagnostics,
             vpn::vpn_traffic,
+            vpn::vpn_totals,
             vpn::vpn_processes,
             vpn::vpn_remove,
             warp_usque::warp_usque_status,

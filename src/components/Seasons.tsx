@@ -1,4 +1,5 @@
 import React from 'react';
+import {createPortal} from 'react-dom';
 import { CalendarDays, Flower2, Leaf, Snowflake, Sun, Ban } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { modes, readSeason, seasonFor, type Mode } from '../utils/seasons';
@@ -47,7 +48,19 @@ function usePreferences() {
 const Context = React.createContext<ReturnType<typeof usePreferences> | null>(null);
 export function SeasonProvider({children}: React.PropsWithChildren) {
   const value = usePreferences();
-  return <Context.Provider value={value}>{children}</Context.Provider>;
+  const [dialog,setDialog]=React.useState<HTMLDialogElement|null>(null);
+  React.useEffect(()=>{
+    const update=()=>setDialog(document.querySelector<HTMLDialogElement>('dialog[open]'));
+    const observer=new MutationObserver(update);
+    observer.observe(document.body,{subtree:true,attributes:true,attributeFilter:['open']});
+    update();
+    return ()=>observer.disconnect();
+  },[]);
+  return <Context.Provider value={value}>
+    {children}
+    {createPortal(<SeasonalArt/>,document.body)}
+    {dialog&&createPortal(<SeasonalArt/>,dialog)}
+  </Context.Provider>;
 }
 export function SeasonPicker() {
   const {language,t} = useI18n();
@@ -82,7 +95,7 @@ export function SeasonalArt({hero=false}:{hero?:boolean}) {
   const Icon = icons[active];
   return <div aria-hidden="true" data-season={active} data-moving={motion}
     className={hero?'season-art season-landscape':'season-art season-backdrop'}>
-    {Array.from({length:hero?25:14},(_,i) =>
+    {Array.from({length:hero?25:52},(_,i) =>
       <i key={i} style={{left:(i*37+7)%97+'%',top:(i*23+4)%87+'%',
         opacity:0.35+(i%5)*0.13,animationDelay:-i*1.7+'s',animationDuration:9+i%7+'s'}}>
         {active==='winter' && i%4===0 ? <Icon size={12}/> :

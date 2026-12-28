@@ -197,7 +197,14 @@ pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
     let list: Vec<_> = profiles()?
         .iter()
         .map(
-            |p| json!({"kind":p.kind,"name":p.name,"group":p.source.as_ref().map(Source::summary)}),
+            |p| {
+                use sha2::{Digest,Sha256};
+                let group = p.source.as_ref().map(Source::summary);
+                let address = p.address().ok();
+                let key = json!([group.as_ref().and_then(|g|g.get("key")),p.kind,p.name,address]);
+                let uid = format!("{:x}",Sha256::digest(key.to_string().as_bytes()));
+                json!({"uid":uid,"kind":p.kind,"name":p.name,"group":group})
+            },
         )
         .collect();
     let lock = state.vpn.session.lock();

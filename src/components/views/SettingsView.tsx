@@ -57,7 +57,37 @@ const EXTERNAL_LINKS: { url: string; label: string; labelKey?: "flowsealLink" }[
 ];
 
 
+function SettingsSearch({navigate}:Pick<SettingsViewProps,'navigate'>){
+  const {language}=useI18n();
+  const [query,set]=React.useState('');
+  const ref=React.useRef<HTMLDivElement>(null);
+  const [matches,update]=React.useState<HTMLElement[]>([]);
+  const hint={ru:'Поиск по настройкам',uk:'Пошук у налаштуваннях',en:'Search settings'}[language];
+  const links=([['vpn','VPN · TUN · SOCKS5 · прокси · proxy · проксі · Kill Switch'],['dns','DNS · IPv6'],['tailscale','Tailscale · Exit Node'],['warp','WARP']] as const)
+    .filter(([,label])=>label.toLowerCase().includes(query.trim().toLowerCase()));
+  return <div ref={ref} className="t-card p-3">
+    <input type="search" className="t-input w-full" aria-label={hint} placeholder={hint} value={query} onChange={e=>{
+      set(e.target.value);
+      const term=e.target.value.trim().toLowerCase();
+      const root=ref.current?.parentElement;
+      if(!root||!term){update([]);return;}
+      const items=Array.from(root.querySelectorAll<HTMLElement>('h2,h3,h4,label,button,.t-section-title,p,span'));
+      update(items.filter(el=>!ref.current?.contains(el)&&el.offsetWidth&&el.innerText.toLowerCase().includes(term)
+        && !Array.from(el.children).some(c=>c.textContent?.toLowerCase().includes(term))).slice(0,8));
+    }}/>
+    {query.trim()&&<div className="flex flex-wrap gap-2 mt-2 text-xs" role="status">
+      {!matches.length&&!links.length&&({ru:'Нет совпадений в текущем режиме',uk:'Збігів у цьому режимі немає',en:'No matches in this mode'})[language]}
+      {links.map(([tab,text])=><button key={tab} className="t-btn t-btn-ghost" onClick={()=>navigate(tab)}>{text.split(' · ')[0]} ↗</button>)}
+      {matches.map((el,i)=><button type="button" className="t-btn t-btn-ghost truncate max-w-full" key={i} onClick={()=>{
+        el.scrollIntoView({block:'center'});
+        el.animate([{outline:'2px solid currentColor'},{outline:'2px solid transparent'}],{duration:1800});
+      }}>{el.innerText.slice(0,68)}</button>)}
+    </div>}
+  </div>;
+}
+
 interface SettingsViewProps {
+  navigate:(tab:'vpn'|'warp'|'dns'|'tailscale')=>void;
   /** Shell view mode (redesign): false = Простой вид, true = Эксперт. */
   expertMode?: boolean;
   /** Switch the shell to expert mode (simple view's "show all settings"). */
@@ -116,6 +146,7 @@ engineDebug: boolean;
 export const SettingsView: React.FC<SettingsViewProps> = React.memo(
   ({
     expertMode = false,
+    navigate,
     onExpertModeChange,
     isElevated,
     adminGateApplicable,
@@ -394,6 +425,7 @@ engineDebug,
       // 7px scrollable at 1050x760.
       return (
         <div className="space-y-3 max-w-4xl">
+          <SettingsSearch navigate={navigate}/>
           <NetworkSettings />
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
             <ThemePicker className="lg:col-span-2 stagger-item" />
@@ -651,6 +683,7 @@ engineDebug,
 
     return (
       <div className="expert-page expert-settings">
+        <SettingsSearch navigate={navigate}/>
         <NetworkSettings />
         <ExpertNav links={[["expert-system", t.expert.system], ["expert-watchdog", t.expert.watchdog],
           ["expert-updates", t.expert.updates], ["expert-theme", t.expert.appearance], ["expert-apps", t.expert.apps]]}/>

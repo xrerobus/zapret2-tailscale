@@ -214,10 +214,8 @@ pub(super) fn api(cfg: &mut Value) -> Result<(u16, String), String> {
         json!({"clash_api":{"external_controller":format!("127.0.0.1:{port}"),"secret":secret}});
     Ok((port, secret))
 }
-#[tauri::command]
-pub async fn vpn_traffic(state: State<'_, AppState>) -> Result<BTreeMap<String, [u64; 2]>, String> {
+async fn traffic_snapshot(state: &AppState) -> Result<Option<(u16, Value)>, String> {
     let conn = state.vpn.api.lock().clone();
-    let mut out = BTreeMap::new();
     if let Some((port, secret)) = conn {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -235,6 +233,24 @@ pub async fn vpn_traffic(state: State<'_, AppState>) -> Result<BTreeMap<String, 
             .await
             .map_err(|_| "API")?;
         let body: Value = serde_json::from_slice(&data).map_err(|_| "API")?;
+        if state.vpn.api.lock().as_ref().map(|api| api.0) == Some(port) {
+            return Ok(Some((port, body)));
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn vpn_totals(state: State<'_, AppState>) -> Result<Option<(u16,u64,u64)>, String> {
+    Ok(traffic_snapshot(&state).await?.and_then(|(port, body)| {
+        Some((port, body["downloadTotal"].as_u64()?, body["uploadTotal"].as_u64()?))
+    }))
+}
+
+#[tauri::command]
+pub async fn vpn_traffic(state: State<'_, AppState>) -> Result<BTreeMap<String, [u64; 2]>, String> {
+    let mut out = BTreeMap::new();
+    if let Some((_,body)) = traffic_snapshot(&state).await? {
         for c in body["connections"].as_array().into_iter().flatten() {
             let name = ["processPath", "process"]
                 .iter()
