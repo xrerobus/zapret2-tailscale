@@ -2,6 +2,7 @@ import React from "react";
 import { useI18n } from "../i18n";
 import { THEMES, useTheme } from "../utils/theme";
 import { ThemeSwatch } from "./ThemeSwatch";
+import { SeasonPicker } from "./Seasons";
 
 /** Settings card with small sunrise landscapes. */
 export const ThemePicker: React.FC<{ className?: string; style?: React.CSSProperties }> = ({
@@ -72,6 +73,7 @@ export const ThemePicker: React.FC<{ className?: string; style?: React.CSSProper
           );
         })}
       </div>
+      <SeasonPicker/>
     </div>
   );
 };

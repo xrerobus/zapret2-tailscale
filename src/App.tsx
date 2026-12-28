@@ -38,6 +38,7 @@ import { ExpertJump, type ExpertDestination } from './components/ExpertNav';
 import { readLayout } from './components/ExpertLayout';
 import { AlertCircle, CheckCircle2, ShieldAlert, X } from "lucide-react";
 import { useI18n } from "./i18n";
+import { SeasonProvider, SeasonalArt } from "./components/Seasons";
 import { formatErrorMessage } from "./utils/error";
 import { notifyUser, setNotificationsEnabled } from "./utils/notify";
 import {
@@ -1327,6 +1328,7 @@ export const App: React.FC = () => {
 
   return (
     <ThemeContext.Provider value={themeCtx}>
+    <SeasonProvider>
     <UptimeContext.Provider value={uptime}>
     <div
       data-engine={status.state === "running" ? "on" : "off"}
@@ -1345,7 +1347,8 @@ export const App: React.FC = () => {
       />
 
       {/* Main Content Area — floating panel */}
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+      <div className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        <SeasonalArt/>
         {/* Top Header Bar */}
         <div className="relative z-50">
           <TopBar
@@ -1708,6 +1711,7 @@ engineDebug={engineDebug}
       {paletteAutoTune.autoTuneModal}
     </div>
     </UptimeContext.Provider>
+    </SeasonProvider>
     </ThemeContext.Provider>
   );
 };

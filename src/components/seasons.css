@@ -1,0 +1,38 @@
+[data-season=auto] { --season:var(--sun-2) }
+[data-season=off] { --season:var(--c-ink4) }
+[data-season=winter] { --season:166 222 255 }
+[data-season=spring] { --season:255 166 204 }
+[data-season=summer] { --season:255 218 109 }
+[data-season=autumn] { --season:246 144 72 }
+.season-picker { container-type:inline-size }
+.season-grid { display:grid; grid-template-columns:repeat(6,1fr); gap:7px; margin-top:12px }
+@container (max-width:530px) { .season-grid { grid-template-columns:repeat(3,1fr) } }
+.season-grid button {
+  display:flex; flex-direction:column; align-items:center; gap:6px; cursor:pointer;
+  font-size:12px; color:rgb(var(--c-ink2)); padding:10px 3px; border-radius:11px;
+  border:1px solid rgb(var(--c-ink) / .12);
+  background:linear-gradient(155deg,rgb(var(--season) / .1),transparent);
+}
+.season-grid svg { color:rgb(var(--season)) }
+.season-grid button:hover,.season-grid button[aria-pressed=true] {
+  border-color:rgb(var(--season) / .85); background-color:rgb(var(--season) / .09);
+}
+.season-art { position:absolute; inset:0; pointer-events:none; overflow:hidden; color:rgb(var(--season)) }
+.season-backdrop {
+  opacity:.26;
+  background:radial-gradient(ellipse at 92% 0%,rgb(var(--season) / .32),transparent 54%);
+}
+.season-landscape {
+  left:32%; bottom:var(--water); opacity:.78;
+  mask-image:linear-gradient(90deg,transparent,#000 38%);
+}
+.season-art i { position:absolute; display:block }
+.season-art b { display:block; width:4px; height:4px; border-radius:50%; background:currentColor }
+.season-art[data-season=spring] b { width:9px; height:5px; border-radius:90% 10% 85% 20% }
+.season-art[data-season=summer] b { box-shadow:0 0 6px 2px currentColor }
+@media (prefers-reduced-motion:no-preference) {
+  .season-landscape[data-moving=true] i { animation:season-drift ease-in-out infinite alternate }
+  .season-landscape[data-season=summer][data-moving=true] i { animation-name:season-glow }
+}
+@keyframes season-drift { from { transform:translate(-9px,-15px) rotate(-18deg) } to { transform:translate(12px,24px) rotate(44deg) } }
+@keyframes season-glow { from { transform:translateY(12px); opacity:.16 } to { transform:translateY(-13px); opacity:.96 } }

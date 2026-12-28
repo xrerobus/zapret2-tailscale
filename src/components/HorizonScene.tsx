@@ -1,5 +1,6 @@
 import React from 'react';
 import { HorizonSun } from './HorizonSun';
+import { SeasonalArt } from './Seasons';
 
 // The landscape stretches with the window. The switch keeps its aspect ratio
 // and shares the same waterline and focal point in both dashboard layouts.
@@ -16,6 +17,7 @@ export const HorizonScene = React.memo(function HorizonScene(props: React.Compon
       <path d="M0 110 38 118 56 114 96 127 118 126 145 135 201 121 239 133 279 128 319 138 346 132 370 135 400 126 425 131 445 126 465 130 488 122 522 143 558 155H0Z M682 155 700 145 726 140 755 121 769 124 800 108V155Z" fill="rgb(var(--sky))"/>
       <path d="M0 128 45 133 76 130 96 135 140 140 169 138 213 144 252 138 277 141 313 139 362 146 388 141 400 144 416 139 459 149 480 147 514 155H0Z M706 155 742 143 759 142 800 128V155Z" fill="rgb(var(--c-cardin))"/>
     </svg>
+    <SeasonalArt hero/>
     <div className="horizon-water"/>
     <div className="horizon-control">
       <HorizonSun {...props} disabled={props.busy}/>
