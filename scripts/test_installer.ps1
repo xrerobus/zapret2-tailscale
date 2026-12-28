@@ -24,7 +24,7 @@ function Require-File([string]$Relative) {
 }
 $installArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART', '/NOICONS', '/TASKS=', ('/DIR="' + $appDir + '"'))
 Run-Setup $setup ($installArgs + ('/LOG="' + (Join-Path $testRoot 'install.log') + '"'))
-foreach ($file in @('zapret2.exe', 'zapret2-svc.exe', 'zapret2-logon.exe', 'bin\winws2.exe', 'bin\usque\usque.exe','bin\xray-masque\xray.exe','bin\tun2proxy\tun2proxy-bin.exe','bin\tun2proxy\wintun.dll', 'bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe', 'bin\WinDivert64.sys', 'strategies\zapret-lib.lua', 'installed.txt', 'unins000.exe', 'unins000.dat')) {
+foreach ($file in @('zapret2.exe', 'zapret2-svc.exe', 'zapret2-logon.exe', 'bin\winws2.exe', 'bin\usque\usque.exe','bin\xray-masque\xray.exe','bin\xray-masque\wintun.dll','bin\tun2proxy\tun2proxy-bin.exe','bin\tun2proxy\wintun.dll', 'bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe', 'bin\WinDivert64.sys', 'strategies\zapret-lib.lua', 'installed.txt', 'unins000.exe', 'unins000.dat')) {
     Require-File $file
 }
 # Existing profiles, personal lists and learned domains must survive reinstall

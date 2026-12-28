@@ -4,7 +4,7 @@ param([string]$PackageDir = 'release-pkg', [string]$OutputDir = 'installer-outpu
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $package = (Resolve-Path -LiteralPath $PackageDir).Path
-foreach ($required in @('zapret2.exe','zapret2-svc.exe','zapret2-logon.exe','bin\winws2.exe','bin\WinDivert64.sys','strategies\zapret-lib.lua','LICENSE','bin\usque\usque.exe','bin\xray-masque\xray.exe','bin\tun2proxy\tun2proxy-bin.exe','bin\tun2proxy\wintun.dll','bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe','bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\libcronet.dll')) {
+foreach ($required in @('zapret2.exe','zapret2-svc.exe','zapret2-logon.exe','bin\winws2.exe','bin\WinDivert64.sys','strategies\zapret-lib.lua','LICENSE','bin\usque\usque.exe','bin\xray-masque\xray.exe','bin\xray-masque\wintun.dll','bin\tun2proxy\tun2proxy-bin.exe','bin\tun2proxy\wintun.dll','bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe','bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\libcronet.dll')) {
     if (!(Test-Path -LiteralPath (Join-Path $package $required) -PathType Leaf)) { throw "Incomplete package: $required" }
 }
 $version = (Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
