@@ -1,5 +1,9 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=guard.cpp");
+        cc::Build::new().cpp(true).file("guard.cpp").compile("vpn_guard");
+        println!("cargo:rustc-link-lib=fwpuclnt");
+        println!("cargo:rustc-link-lib=iphlpapi");
         // TaskDialogIndirect needs Common Controls v6 even in the test harness.
         // Only release binaries should request elevation at load time.
         let profile = if std::env::var("PROFILE").as_deref() == Ok("release") {

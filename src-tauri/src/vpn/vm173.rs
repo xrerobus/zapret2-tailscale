@@ -90,7 +90,8 @@ async fn isolated_vm() {
     ] {
         let mut ss = Session::new().unwrap();
         let port = available(0).unwrap();
-        let net:network::Network=serde_json::from_value(json!({"engine":engine,"port":port,"mtu":1500,"stack":"mixed","localDns":false,"dns":"1.1.1.1","ipv6":true,"strict":true,"lan":false,"sniff":true,"exclusions":[],"http":true})).unwrap();
+        let protect = engine == "sing" && mode == "system";
+        let net:network::Network=serde_json::from_value(json!({"protect":protect,"engine":engine,"port":port,"mtu":1500,"stack":"mixed","localDns":false,"dns":"1.1.1.1","ipv6":true,"strict":true,"lan":false,"sniff":true,"exclusions":[],"http":true})).unwrap();
         let mut cfg = config(socks(endpoint), !net.external(), port, None, vec![], vec![]);
         net.configure(&mut cfg);
         cfg["route"]["find_process"] = json!(true);
@@ -132,6 +133,7 @@ async fn isolated_vm() {
                 .is_ok();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+        if ready && protect { ss.guard(Some(ip)).unwrap(); }
         if mode == "system" {
             let routes = route_state().await;
             let ipv6 = trace6(&a).await;
@@ -160,7 +162,7 @@ async fn isolated_vm() {
             let after = route_state().await;
             let direct_after = trace(&a, None).await.as_ref() == Some(&direct);
             eprintln!("QA {engine} forced_exit={dead} routes4/6_after={after} direct_after={direct_after}");
-            if !dead || after != "0/0" {
+            if !dead || after != "0/0" || (protect && direct_after) {
                 failed += 1
             }
         }
@@ -168,7 +170,7 @@ async fn isolated_vm() {
         if mode == "system" {
             let dns = dns_answer().await;
             eprintln!("QA {engine} DNS restored={dns}");
-            if !dns {
+            if !dns || trace(&a, None).await.as_ref() != Some(&direct) {
                 failed += 1
             }
         }

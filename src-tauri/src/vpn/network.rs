@@ -37,7 +37,7 @@ impl Network {
         {
             return Err("Проверьте режим, порт и MTU".into());
         }
-        if self.protect && (self.engine != "sing" || !self.ipv6 || !self.strict || self.local_dns) {
+        if self.protect && (!tun || self.lan || !self.exclusions.is_empty() || self.engine != "sing" || !self.ipv6 || !self.strict || self.local_dns) {
             return Err(
                 "Kill Switch требует sing-box, IPv6, строгую маршрутизацию и удалённый DNS".into(),
             );
@@ -104,6 +104,10 @@ impl Network {
             "tun2proxy/tun2proxy-bin.exe"
         })
         .ok_or("Нет выбранного ядра TUN")?;
+        if !xray {
+            super::checks::powershell("if(Get-NetAdapter -Name Zapret2Proxy -ErrorAction SilentlyContinue){exit 1};exit 0", name)
+                .await.map_err(|_| "Проверьте, свободен ли интерфейс Zapret2Proxy")?;
+        }
         let mut c = command(&exe);
         if xray {
             c.args(["run", "-config", "stdin:", "-format", "json"])
@@ -141,6 +145,26 @@ impl Network {
         }
         ss.children.push(child);
         wait_interface(name).await?;
+        if !xray {
+            ss.guard(None)?;
+            if self.ipv6 {
+                super::checks::powershell(r#"
+                $ErrorActionPreference='Stop'
+                $nic=Get-NetAdapter -Name Zapret2Proxy
+                $idx=$nic.ifIndex
+                if(!(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object IPAddress -NotLike 'fe80:*')){
+                    New-NetIPAddress -InterfaceIndex $idx -IPAddress 'fdfe:dcba:9874::1' -PrefixLength 126 -PolicyStore ActiveStore | Out-Null
+                }
+                foreach($prefix in '::/1','8000::/1'){
+                    if(!(Get-NetRoute -InterfaceIndex $idx -DestinationPrefix $prefix -PolicyStore ActiveStore -ErrorAction SilentlyContinue)){
+                        New-NetRoute -InterfaceIndex $idx -DestinationPrefix $prefix -NextHop '::' -PolicyStore ActiveStore -RouteMetric 1 | Out-Null
+                    }
+                }
+                Start-Sleep -Seconds 2
+                if(!(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv6 -AddressState Preferred | Where-Object IPAddress -NotLike 'fe80:*')){exit 1}
+                "#, name).await?;
+            }
+        }
         if ss.dead() {
             return Err(format!("{}: TUN не запустился", self.engine));
         }

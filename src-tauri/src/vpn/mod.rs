@@ -153,6 +153,14 @@ impl Vpn {
                 *self.relay.lock() = Some(r);
             }
         }
+        if died && !conflict && self.session.lock().as_ref().is_some_and(|(_, s)| s.protected) {
+            let relay = self.relay.lock().take();
+            if let Some(mut r) = relay {
+                r.close().await;
+            }
+            *self.error.lock() = Some("TUN завершился. Kill Switch активен до отключения VPN".into());
+            return;
+        }
         if died || conflict {
             *self.error.lock() = Some(
                 if died {
@@ -361,6 +369,10 @@ pub async fn vpn_connect(
     let external = network.as_ref().is_some_and(network::Network::external);
     if let Some(net) = &network {
         net.validate(tun)?;
+        if net.protect && (!domains.is_empty() || !processes.is_empty()
+            || apps.as_ref().is_some_and(|a| a.mode != "system")) {
+            return Err("Kill Switch несовместим с прямыми маршрутами приложений и доменов".into());
+        }
     }
     let endpoint = if external {
         if !domains.is_empty()
@@ -453,6 +465,9 @@ pub async fn vpn_connect(
         cfg["route"]["find_process"] = json!(true);
         api_handle = Some(manager::api(&mut cfg)?);
         ss.sing(&state, &mut rev, cfg, tun, port).await?;
+        if network.as_ref().is_some_and(|n| n.protect) {
+            ss.guard(Some(bypass.ok_or("Нет IPv4 сервера")?))?;
+        }
         if let (Some(net), Some(ip)) = (&network, endpoint) {
             net.start(&mut ss, ip).await?;
             if blocked(&state).await {

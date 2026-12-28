@@ -6161,6 +6161,7 @@ name = "zapret2-supervisor"
 version = "1.7.3"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "clap",
  "embed-resource 2.5.2",
  "hex",

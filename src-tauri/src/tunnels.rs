@@ -145,7 +145,20 @@ use serde_json::{json, Value};
 pub fn core() -> Option<PathBuf> {
     binary("sing-box/sing-box-1.14.11-lx.61-windows-amd64/sing-box.exe")
 }
+extern "C" {
+    fn vpn_guard_open(handle: *mut usize, endpoint: u32) -> u32;
+    fn vpn_guard_close(handle: usize);
+}
+struct Guard(usize);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe { vpn_guard_close(self.0) }
+    }
+}
+
 pub struct Session {
+    guard: Option<Guard>,
+    pub protected: bool,
     pub lease: Option<std::fs::File>,
     pub children: Vec<Child>,
     pub(crate) job: JobObject,
@@ -155,12 +168,27 @@ pub struct Session {
 impl Session {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
+            guard: None,
+            protected: false,
             lease: None,
             children: vec![],
             job: JobObject::create().map_err(|e| e.to_string())?,
             pause: None,
             port: 0,
         })
+    }
+    pub fn guard(&mut self, endpoint: Option<std::net::Ipv4Addr>) -> Result<(), String> {
+        let mut handle = 0;
+        if endpoint.is_some_and(|ip| ip.is_unspecified()) {
+            return Err("Укажите IPv4 сервера".into());
+        }
+        let status = unsafe { vpn_guard_open(&mut handle, endpoint.map(u32::from).unwrap_or_default()) };
+        if status != 0 {
+            return Err(format!("Windows Filtering Platform: {status:#x}"));
+        }
+        self.guard = Some(Guard(handle));
+        self.protected = endpoint.is_some();
+        Ok(())
     }
     pub fn dead(&mut self) -> bool {
         self.children
