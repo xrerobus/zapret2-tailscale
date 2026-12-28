@@ -27,6 +27,19 @@ Run-Setup $setup ($installArgs + ('/LOG="' + (Join-Path $testRoot 'install.log')
 foreach ($file in @('zapret2.exe', 'zapret2-svc.exe', 'zapret2-logon.exe', 'bin\winws2.exe', 'bin\usque\usque.exe','bin\xray-masque\xray.exe','bin\xray-masque\wintun.dll','bin\tun2proxy\tun2proxy-bin.exe','bin\tun2proxy\wintun.dll', 'bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe', 'bin\WinDivert64.sys', 'strategies\zapret-lib.lua', 'installed.txt', 'unins000.exe', 'unins000.dat')) {
     Require-File $file
 }
+# Exercise the GUI-subsystem binary with redirected handles and no TUN adapter.
+$psi=[Diagnostics.ProcessStartInfo]::new((Join-Path $appDir 'zapret2.exe'),'--vpn-guard')
+$psi.UseShellExecute=$false
+$psi.RedirectStandardInput=$true
+$psi.RedirectStandardOutput=$true
+$psi.CreateNoWindow=$true
+$p=[Diagnostics.Process]::Start($psi)
+$p.StandardInput.BaseStream.Write([byte[]](192,0,2,100,1),0,5)
+$p.StandardInput.BaseStream.Flush()
+$p.StandardInput.Close()
+if(!$p.WaitForExit(15000)){ $p.Kill(); throw 'Guard timeout' }
+if($p.StandardOutput.ReadToEnd() -notmatch 'WFP=[1-9]'){ throw 'Guard did not report missing TUN' }
+Write-Host 'Guard IPC verified'
 # Existing profiles, personal lists and learned domains must survive reinstall
 # and removal byte-for-byte. Include data absent from the release package.
 $personal = @('data\warp\config.json','data\warp\prefs.json','data\vpn\profiles.json', 'configs\app_settings.json', 'configs\custom_profiles.json', 'configs\network_profiles.json',

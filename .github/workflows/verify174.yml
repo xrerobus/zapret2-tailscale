@@ -1,0 +1,24 @@
+name: Installer 174 validation
+on:
+  push:
+    branches: [qa/installer-174]
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.7.4 --pattern '*-setup.exe'
+          if ($LASTEXITCODE) {throw 'download failed'}
+          if ((Get-FileHash ./zapret2-v1.7.4-windows-x64-setup.exe).Hash -ne '45135787295B3659BEA6162B84BB60B1671F36F5BB429213A371C17DE537173C') {throw 'SHA256'}
+      - name: Verify setup and removal
+        run: ./scripts/test_installer.ps1 -SetupPath ./zapret2-v1.7.4-windows-x64-setup.exe
+
