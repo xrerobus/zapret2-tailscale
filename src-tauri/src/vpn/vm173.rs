@@ -53,6 +53,38 @@ async fn trace(path: &std::path::Path, port: Option<u16>) -> Option<String> {
         .into(),
     )
 }
+async fn edge_doh() -> Option<bool> {
+    let edge =
+        std::path::Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
+    let profile = tempfile::tempdir().ok()?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(18),
+        command(edge)
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .args([
+                "--headless=new",
+                "--no-first-run",
+                "--disable-background-networking",
+                "--disable-gpu",
+                "--dump-dom",
+                "https://dns.google/resolve?name=example.com&type=A",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let dom = String::from_utf8_lossy(&out.stdout);
+    if dom.contains("Answer") && dom.contains("example.com") {
+        Some(true)
+    } else if dom.contains("ERR_") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 async fn dns_answer() -> bool {
     checks::powershell(r#"Clear-DnsClientCache
     if(Resolve-DnsName example.com -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction SilentlyContinue | Where-Object IPAddress){'yes'}else{'no'}"#,"Zapret2QA").await.unwrap()=="yes"
@@ -93,6 +125,9 @@ async fn isolated_vm() {
         fs::copy(r"C:\Windows\System32\curl.exe", path).unwrap();
     }
     let direct = trace(&a, None).await.expect("direct trace");
+    let base = exit_diagnostics().await;
+    let edge = edge_doh().await;
+    eprintln!("QA native IPv4/IPv6/DNS={base:?} browser DoH baseline={edge:?}");
     let mut failed = 0;
     assert!(dns_answer().await, "DNS baseline");
     for (engine, mode) in [
@@ -184,6 +219,17 @@ async fn isolated_vm() {
             ss.children.last_mut().unwrap().kill().await.unwrap();
             tokio::time::sleep(Duration::from_secs(2)).await;
             let dead = ss.dead();
+            if engine == "sing" && ready {
+                let doh = edge_doh().await;
+                eprintln!("QA browser DoH after TUN crash={doh:?}");
+                if doh == Some(true) {
+                    failed += 1;
+                }
+            }
+            if ready {
+                assert!(trace(&a, None).await.is_none());
+            }
+
             let after = route_state().await;
             if engine == "sing" && ready {
                 ss.simulate_owner_loss();

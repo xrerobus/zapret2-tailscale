@@ -85,7 +85,11 @@ pub async fn snapshot(s: &AppState) -> Result<crate::engine::supervisor::Supervi
         .await
         .map_err(|_| "Таймаут службы")?
 }
-pub async fn actual_exit(s:&AppState)->bool{snapshot(s).await.is_ok_and(|v|v.exit_guard.exit_node_active)}
+pub async fn actual_exit(s: &AppState) -> bool {
+    snapshot(s)
+        .await
+        .is_ok_and(|v| v.exit_guard.exit_node_active)
+}
 pub async fn blocked(s: &AppState) -> bool {
     snapshot(s)
         .await
@@ -135,9 +139,17 @@ impl Pause {
         self.strategy.is_some()
     }
     pub async fn resume(self, s: &AppState, revision: u32) -> Result<(), String> {
-        if self.revision!=revision || self.strategy.is_none(){return Ok(())}
-        if blocked(s).await { *s.vpn.pending.lock()=Some(self);return Ok(()) }
-        if snapshot(s).await?.state==SupervisorState::Stopped {let b=s.backend.read().clone();b.start(self.strategy,None).await?;}
+        if self.revision != revision || self.strategy.is_none() {
+            return Ok(());
+        }
+        if blocked(s).await {
+            *s.vpn.pending.lock() = Some(self);
+            return Ok(());
+        }
+        if snapshot(s).await?.state == SupervisorState::Stopped {
+            let b = s.backend.read().clone();
+            b.start(self.strategy, None).await?;
+        }
         Ok(())
     }
 }
@@ -159,32 +171,55 @@ pub fn guard_worker() {
     use std::io::{Read, Write};
     let mut request = [0; 5];
     let mut input = std::io::stdin().lock();
-    if input.read_exact(&mut request).is_err() || !(1..=3).contains(&request[4]) { return; }
+    if input.read_exact(&mut request).is_err() || !(1..=3).contains(&request[4]) {
+        return;
+    }
     let endpoint = u32::from_be_bytes(request[..4].try_into().unwrap());
     let mut handle = 0;
     let status = unsafe { vpn_guard_open(&mut handle, endpoint, request[4] as u32) };
     let mut out = std::io::stdout().lock();
-    if writeln!(out, "WFP={status}").and_then(|_| out.flush()).is_ok() && status == 0 {
+    if writeln!(out, "WFP={status}")
+        .and_then(|_| out.flush())
+        .is_ok()
+        && status == 0
+    {
         // EOF without a normal shutdown byte means the owner disappeared.
         if input.read_exact(&mut [0]).is_err() && endpoint != 0 {
             std::thread::sleep(Duration::from_secs(if cfg!(test) { 8 } else { 60 }));
         }
     }
-    if status == 0 { unsafe { vpn_guard_close(handle) } }
+    if status == 0 {
+        unsafe { vpn_guard_close(handle) }
+    }
 }
 
 #[cfg(all(test, windows))]
 #[test]
 #[ignore]
-fn guard_subprocess() { guard_worker(); }
+fn guard_subprocess() {
+    guard_worker();
+}
 
+// A second independent session keeps filtering if the worker itself fails.
+#[cfg(windows)]
+struct LocalFilter(usize);
+#[cfg(windows)]
+impl Drop for LocalFilter {
+    fn drop(&mut self) {
+        unsafe { vpn_guard_close(self.0) }
+    }
+}
 struct Guard(std::process::Child);
 impl Drop for Guard {
     fn drop(&mut self) {
         use std::io::Write;
-        if let Some(mut pipe) = self.0.stdin.take() { let _ = pipe.write_all(&[1]); }
+        if let Some(mut pipe) = self.0.stdin.take() {
+            let _ = pipe.write_all(&[1]);
+        }
         for _ in 0..50 {
-            if matches!(self.0.try_wait(), Ok(Some(_))) { return; }
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = self.0.kill();
@@ -194,6 +229,8 @@ impl Drop for Guard {
 
 pub struct Session {
     guard: Option<Guard>,
+    #[cfg(windows)]
+    local_filter: Option<LocalFilter>,
     pub protected: bool,
     pub lease: Option<std::fs::File>,
     pub children: Vec<Child>,
@@ -205,6 +242,8 @@ impl Session {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             guard: None,
+            #[cfg(windows)]
+            local_filter: None,
             protected: false,
             lease: None,
             children: vec![],
@@ -213,22 +252,56 @@ impl Session {
             port: 0,
         })
     }
-    pub fn guard(&mut self, endpoint: Option<std::net::Ipv4Addr>, engine: &str) -> Result<(), String> {
-        use std::io::{Write, BufRead};
-        let id = match engine { "sing"=>1, "xray"=>2, "tun2proxy"=>3, _=>return Err("TUN".into()) };
-        if endpoint.is_some_and(|ip| ip.is_unspecified()) { return Err("Укажите IPv4 сервера".into()); }
-        let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e|e.to_string())?);
+    pub fn guard(
+        &mut self,
+        endpoint: Option<std::net::Ipv4Addr>,
+        engine: &str,
+    ) -> Result<(), String> {
+        use std::io::{BufRead, Write};
+        let id = match engine {
+            "sing" => 1,
+            "xray" => 2,
+            "tun2proxy" => 3,
+            _ => return Err("TUN".into()),
+        };
+        if endpoint.is_some_and(|ip| ip.is_unspecified()) {
+            return Err("Укажите IPv4 сервера".into());
+        }
+        let mut cmd =
+            std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        if cfg!(test) { cmd.args(["--exact","tunnels::guard_subprocess","--ignored","--nocapture"]); }
-        else { cmd.arg("--vpn-guard"); }
-        let mut guard = Guard(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e|e.to_string())?);
-        let mut request = endpoint.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED).octets().to_vec();
+        if cfg!(test) {
+            cmd.args([
+                "--exact",
+                "tunnels::guard_subprocess",
+                "--ignored",
+                "--nocapture",
+            ]);
+        } else {
+            cmd.arg("--vpn-guard");
+        }
+        let mut guard = Guard(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?,
+        );
+        let mut request = endpoint
+            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)
+            .octets()
+            .to_vec();
         request.push(id);
-        guard.0.stdin.as_mut().unwrap().write_all(&request).map_err(|e|e.to_string())?;
+        guard
+            .0
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&request)
+            .map_err(|e| e.to_string())?;
         let reader = std::io::BufReader::new(guard.0.stdout.take().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -239,20 +312,45 @@ impl Session {
                 }
             }
         });
-        let code = rx.recv_timeout(Duration::from_secs(10)).map_err(|_|"Нет ответа от защиты WFP")?;
-        if code != "0" { return Err(format!("Windows Filtering Platform: {code}")); }
+        let code = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "Нет ответа от защиты WFP")?;
+        if code != "0" {
+            return Err(format!("Windows Filtering Platform: {code}"));
+        }
+        #[cfg(windows)]
+        {
+            let mut handle = 0;
+            let status = unsafe {
+                vpn_guard_open(
+                    &mut handle,
+                    endpoint.map(u32::from).unwrap_or_default(),
+                    id as u32,
+                )
+            };
+            if status != 0 {
+                return Err(format!("Windows Filtering Platform: {status:#x}"));
+            }
+            self.local_filter = Some(LocalFilter(handle));
+        }
         self.guard = Some(guard);
         self.protected = endpoint.is_some();
         Ok(())
     }
     #[cfg(test)]
     pub fn simulate_owner_loss(&mut self) {
+        #[cfg(windows)]
+        self.local_filter.take();
         self.guard.as_mut().unwrap().0.stdin.take();
     }
     pub fn dead(&mut self) -> bool {
-        self.guard.as_mut().is_some_and(|g| !matches!(g.0.try_wait(), Ok(None))) || self.children
-            .iter_mut()
-            .any(|c| !matches!(c.try_wait(), Ok(None)))
+        self.guard
+            .as_mut()
+            .is_some_and(|g| !matches!(g.0.try_wait(), Ok(None)))
+            || self
+                .children
+                .iter_mut()
+                .any(|c| !matches!(c.try_wait(), Ok(None)))
     }
     pub async fn stop(mut self) -> Option<Pause> {
         let _ = self.job.terminate(1);
@@ -308,7 +406,7 @@ impl Session {
         let exe = core().ok_or("Нет sing-box-lx в bin/sing-box")?;
         // Never write a generated runtime config (including credentials) to disk.
         use tokio::io::AsyncWriteExt;
-        let local_tun=tun && config["inbounds"][1]["type"]=="tun";
+        let local_tun = tun && config["inbounds"][1]["type"] == "tun";
         let bytes = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
         for action in ["check", "run"] {
             if tun && action == "run" {
@@ -339,7 +437,9 @@ impl Session {
             } else {
                 wait_ready(&mut child, port).await?;
                 self.children.push(child);
-                if local_tun {crate::vpn::network::wait_interface("Zapret2Tunnel").await?;}
+                if local_tun {
+                    crate::vpn::network::wait_interface("Zapret2Tunnel").await?;
+                }
                 if tun && blocked(s).await {
                     return Err("TUN остановлен из-за Exit Node".into());
                 }
