@@ -37,7 +37,15 @@ impl Network {
         {
             return Err("Проверьте режим, порт и MTU".into());
         }
-        if self.protect && (!tun || self.lan || !self.exclusions.is_empty() || self.engine != "sing" || !self.ipv6 || !self.strict || self.local_dns) {
+        if self.protect
+            && (!tun
+                || self.lan
+                || !self.exclusions.is_empty()
+                || self.engine != "sing"
+                || !self.ipv6
+                || !self.strict
+                || self.local_dns)
+        {
             return Err(
                 "Kill Switch требует sing-box, IPv6, строгую маршрутизацию и удалённый DNS".into(),
             );
@@ -189,6 +197,24 @@ pub(crate) async fn wait_interface(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protected_mode_requires_full_tunnel() {
+        let mut net: Network = serde_json::from_value(json!({
+            "engine":"sing","protect":true,"port":2080,"mtu":1500,
+            "stack":"mixed","localDns":false,"dns":"1.1.1.1","ipv6":true,
+            "strict":true,"lan":false,"sniff":true,"exclusions":[],"http":true
+        }))
+        .unwrap();
+        assert!(net.validate(true).is_ok());
+        net.lan = true;
+        assert!(net.validate(true).is_err());
+        net.lan = false;
+        net.ipv6 = false;
+        assert!(net.validate(true).is_err());
+        net.ipv6 = true;
+        net.exclusions.push("10.0.0.0/8".parse().unwrap());
+        assert!(net.validate(true).is_err());
+    }
     #[test]
     #[ignore = "local xray"]
     fn xray_tun_check() {

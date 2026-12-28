@@ -7,7 +7,22 @@ async fn mock(port: u16) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok((mut c, _)) = server.accept().await {
             tokio::spawn(async move {
-                let _=async {let mut h=[0;2]; c.read_exact(&mut h).await?; c.read_exact(&mut vec![0;h[1] as usize]).await?;c.write_all(&[5,0]).await?;let mut r=[0;4];c.read_exact(&mut r).await?;let n=match r[3]{1=>4,4=>16,_=>c.read_u8().await? as usize};c.read_exact(&mut vec![0;n+2]).await?;c.write_all(&[5,0,0,1,127,0,0,1,0,80]).await?;let mut buf=[0;4096];c.read(&mut buf).await?;c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\nip=mock\r\n").await }.await;
+                let _=async {let mut h=[0;2]; c.read_exact(&mut h).await?; c.read_exact(&mut vec![0;h[1] as usize]).await?;c.write_all(&[5,0]).await?;let mut r=[0;4];c.read_exact(&mut r).await?;let n=match r[3]{1=>4,4=>16,_=>c.read_u8().await? as usize};let mut dst=vec![0;n+2]; c.read_exact(&mut dst).await?;c.write_all(&[5,0,0,1,127,0,0,1,0,80]).await?;
+                    if dst[n..] == [0,53] {
+                        let size = c.read_u16().await? as usize;
+                        let mut q = vec![0;size];
+                        c.read_exact(&mut q).await?;
+                        let question = b"\x05check\x07example\x03com\x00\x00\x01\x00\x01";
+                        if q.get(12..12+question.len()) == Some(question) {
+                            q.truncate(12 + question.len());
+                            q[2..12].copy_from_slice(&[0x81,0x80,0,1,0,1,0,0,0,0]);
+                            q.extend_from_slice(&[0xc0,12,0,1,0,1,0,0,0,1,0,4,192,0,2,123]);
+                            c.write_u16(q.len() as u16).await?;
+                            c.write_all(&q).await?;
+                        }
+                        return Ok::<(),std::io::Error>(());
+                    }
+                    let mut buf=[0;4096];c.read(&mut buf).await?;c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\nip=mock\r\n").await }.await;
             });
         }
     })
@@ -133,12 +148,22 @@ async fn isolated_vm() {
                 .is_ok();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if ready && protect { ss.guard(Some(ip)).unwrap(); }
+        if ready && protect {
+            ss.guard(Some(ip)).unwrap();
+        }
         if mode == "system" {
             let routes = route_state().await;
             let ipv6 = trace6(&a).await;
             let leak = dns_answer().await;
             eprintln!("QA {engine} routes4/6={routes} ipv6_via_proxy={ipv6} dns_bypass={leak}");
+            if engine == "tun2proxy" {
+                let positive = checks::powershell(r#"Clear-DnsClientCache
+                if(Resolve-DnsName check.example.com. -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction SilentlyContinue | Where-Object IPAddress -eq '192.0.2.123'){'yes'}else{'no'}"#, "Zapret2QA").await.unwrap();
+                eprintln!("QA DNS via tun2proxy={positive}");
+                if positive != "yes" {
+                    failed += 1
+                }
+            }
             if !ipv6 || leak {
                 failed += 1
             }
