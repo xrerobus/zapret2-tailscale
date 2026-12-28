@@ -147,57 +147,20 @@ impl Network {
         Ok(())
     }
 }
-pub(crate) async fn wait_interface(name:&str)->Result<(),String>{
+pub(crate) async fn wait_interface(name: &str) -> Result<(), String> {
     let out=super::checks::powershell(r#"
     $ErrorActionPreference='Stop'
     for($i=0;$i -lt 50;$i++){
-      $r=@(Get-NetRoute -InterfaceAlias $env:VPN_TEST_HOST -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {$_.DestinationPrefix -match '/[01]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "local xray"]
-    fn xray_tun_check() {
-        use std::io::Write;
-        let n = Network {
-            engine: "xray".into(),
-            protect: false,
-            reconnect: false,
-            port: 2080,
-            mtu: 1500,
-            stack: "mixed".into(),
-            local_dns: false,
-            dns: Ipv4Addr::new(1, 1, 1, 1),
-            ipv6: true,
-            strict: true,
-            lan: false,
-            sniff: true,
-            exclusions: vec![],
-            http: true,
-        };
-        let mut child = std::process::Command::new(binary("xray-masque/xray.exe").unwrap())
-            .args(["run", "-test", "-config", "stdin:", "-format", "json"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(
-                n.xray_config(Ipv4Addr::new(192, 0, 2, 1))
-                    .to_string()
-                    .as_bytes(),
-            )
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-    }
-}
-})
+      $r=@(Get-NetRoute -InterfaceAlias $env:VPN_TEST_HOST -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {($_.DestinationPrefix.Split('/')[-1] -as [int]) -le 1})
       if($r.Count -gt 0){Start-Sleep -Milliseconds 500; 'ready';exit 0}
       Start-Sleep -Milliseconds 300
     }
     "#,name).await?;
-    if out.lines().any(|line|line.trim()=="ready"){Ok(())}else{Err(format!("Нет активного маршрута {name}"))}
+    if out.lines().any(|line| line.trim() == "ready") {
+        Ok(())
+    } else {
+        Err(format!("Нет активного маршрута {name}"))
+    }
 }
 #[cfg(test)]
 mod tests {

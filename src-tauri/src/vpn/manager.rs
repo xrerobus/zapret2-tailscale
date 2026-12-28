@@ -50,7 +50,7 @@ impl Source {
                     .and_then(|u| u.host_str().map(String::from))
                     .unwrap_or_default()
             });
-        json!({"key":format!("{:x}",Sha256::digest(self.url.as_bytes())),"name":name,"auto":self.opts.auto.unwrap_or(false),"updated":self.updated,"remaining":self.remaining,"expires":self.expires})
+        json!({"key":format!("{:x}",Sha256::digest(self.url.as_bytes())),"name":name,"auto":self.opts.auto.unwrap_or(false),"proxy":self.opts.proxy.unwrap_or(false),"updated":self.updated,"remaining":self.remaining,"expires":self.expires})
     }
 }
 fn replace_group(
@@ -92,9 +92,18 @@ pub(super) fn merge(
 }
 async fn renew(s: &AppState, src: Source) -> Result<(), String> {
     let port = s.vpn.session.lock().as_ref().map(|(_, x)| x.port);
+    let through_proxy = src.opts.proxy == Some(true);
     let incoming = subscription(src.url, true, src.opts, port).await?;
     let _gate = s.start_gate.write().await;
     ensure_not_exiting(s)?;
+    if through_proxy && port.is_some() && s.vpn.active() {
+        if s.vpn.session.lock().as_ref().map(|(_, x)| x.port) != port {
+            return Err("Подключение изменилось".into());
+        }
+        if let Some(p) = s.vpn.stop().await {
+            p.resume(s, *_gate).await?;
+        }
+    }
     merge(&mut profiles()?, incoming, s.vpn.active())?;
     Ok(())
 }
