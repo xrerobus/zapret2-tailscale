@@ -1024,7 +1024,7 @@ export const App: React.FC = () => {
     statusRevision.current++;
     setEngineConfirmed(false);
     if (!opts?.expected) uptime.publish(0);
-    if (!opts?.expected) setSelectedStrategyId(strategyId);
+    if (!opts?.expected && !strategyId.startsWith("duo:")) setSelectedStrategyId(strategyId);
     setErrorAlert(null);
     setSuccessAlert(null);
     if (!opts?.expected) setStatus((prev) => ({ ...prev, state: "starting" }));
@@ -1034,8 +1034,22 @@ export const App: React.FC = () => {
         customArgs: null,
         expected: opts?.expected,
       });
-      if (opts?.expected) setSelectedStrategyId(strategyId);
-      const stratName = strategies.find((s) => s.id === strategyId)?.name || strategyId;
+      if (opts?.expected || strategyId.startsWith("duo:")) setSelectedStrategyId(strategyId);
+      let stratName = strategies.find((s) => s.id === strategyId)?.name || strategyId;
+      if (strategyId.startsWith("duo:")) {
+        const previous = status.active_strategy || selectedStrategyId;
+        if (previous && !previous.startsWith("duo:") && !status.active_custom_args) {
+          try { localStorage.setItem("duo.previous", previous); } catch { /* optional */ }
+        }
+        const [,yt,ds] = strategyId.split(":");
+        const base = strategies.find(s => s.id === ds);
+        const donor = strategies.find(s => s.id === yt);
+        if (base && donor) {
+          stratName = `YouTube · ${donor.name.replace(/^zapret2 /,'')} + Discord · ${base.name.replace(/^zapret2 /,'')}`;
+          const item = { ...base, id: strategyId, name: stratName, description: stratName, filename: `${yt} + ${ds}` };
+          setStrategies(list => [...list.filter(s => !s.id.startsWith("duo:")), item]);
+        }
+      }
       // The watchdog speaks for itself with its own toast after
       // verifying the switch: a second engine-started toast from the
       // cycle, the restore, or the apply would double-notify.
@@ -1059,7 +1073,7 @@ export const App: React.FC = () => {
     } finally {
       engineTransitionRef.current = false;
     }
-  }, [scheduleRefresh, strategies, t, uptime]);
+  }, [scheduleRefresh, strategies, t, uptime, selectedStrategyId, status.active_strategy, status.active_custom_args]);
 
   // The palette's own auto-tune instance — the same cycle the
   // dashboard and diagnostics buttons run, with pre-check errors

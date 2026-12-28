@@ -645,6 +645,7 @@ async fn main() {
     commands::check_tailscale_update,
     commands::install_tailscale_update,
             commands::list_strategies,
+            commands::compatible_duos,
             commands::start_supervisor,
             commands::stop_supervisor,
             commands::get_probe_metrics,

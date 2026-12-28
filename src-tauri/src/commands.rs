@@ -326,10 +326,21 @@ pub async fn set_autostart_status(enable: bool) -> Result<bool, String> {
 /// Discovers and lists all Lua DPI bypass strategies available on the host.
 #[tauri::command]
 pub async fn list_strategies() -> Result<Vec<LuaStrategy>, String> {
-    tokio::task::spawn_blocking(discover_strategies)
+    tokio::task::spawn_blocking(|| {
+        let mut list = discover_strategies()?;
+        if let Some(id) = crate::platform::settings::settings_snapshot().last_strategy_id.as_deref() {
+            crate::engine::duo::include(&mut list, id);
+        }
+        Ok::<_, crate::platform::process::ProcessError>(list)
+    })
         .await
         .map_err(|e| format!("strategy discovery task failed: {e}"))?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn compatible_duos(ids: Vec<String>) -> Vec<String> {
+    ids.into_iter().take(676).filter(|id| crate::engine::duo::pair(id).is_some()).take(3).collect()
 }
 
 /// Lightweight heartbeat response: supervisor state + elevation only.
@@ -954,7 +965,8 @@ pub async fn probe_strategy(
             discord: disc.status == crate::engine::probes::ProbeStatus::Operational
                 && voice.status == crate::engine::probes::ProbeStatus::Operational,
         };
-        if let Err(e) = crate::network::finish(network, Some(success)).await {
+        let accepted = !strategy_id.starts_with("duo:") || (success.youtube && success.discord);
+        if let Err(e) = crate::network::finish(network, accepted.then_some(success)).await {
             let mut result = probe_error_result(&strategy_id, &strategy_name, &e);
             // The check failed after we launched this process. Preserve its
             // ownership so cancellation can restore or stop our own engine.
@@ -1045,6 +1057,9 @@ pub async fn probe_strategy_screen(
 /// unknown id would silently fall back to flowseal-alt and measure the
 /// wrong strategy under this id's name.
 fn resolve_strategy_name(strategy_id: &str) -> Option<String> {
+    if let Some(name) = crate::engine::duo::title(strategy_id) {
+        return Some(name);
+    }
     discover_strategies()
         .unwrap_or_default()
         .iter()

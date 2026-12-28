@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 pub mod events;
 pub mod imported_strategies;
+pub mod duo;
 pub mod logger;
 pub mod managed;
 pub mod tunnel_guard;

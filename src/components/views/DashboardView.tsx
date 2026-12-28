@@ -73,7 +73,11 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
     watchdogIntervalMinutes,
     onExpertModeChange,
   }) => {
-    const { t } = useI18n();
+    const { t, language } = useI18n();
+    const [sky, setSky] = React.useState(() => {
+      try { return localStorage.getItem('dashboard.sky') || 'theme'; } catch { return 'theme'; }
+    });
+    const copy = (ru:string, uk:string, en:string) => ({ru,uk,en})[language];
 
     const isRunning = status.state === "running";
     const isStarting = status.state === "starting";
@@ -273,6 +277,11 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
     // Простой вид: hero, wizard, service cards, one status card.
     // ------------------------------------------------------------------
     const currentId = isRunning && status.active_strategy ? status.active_strategy : selectedStrategyId;
+    let previousId: string | null = null;
+    if (currentId?.startsWith('duo:')) {
+      try { previousId = localStorage.getItem('duo.previous'); } catch { /* optional */ }
+    }
+    const previous = strategies.find(s => s.id === previousId);
     const current = isRunning && status.active_strategy ? activeStrat : selectedStrat;
     const displayStratName = isRunning && status.active_custom_args
       ? t.strategies.goalCustom
@@ -302,7 +311,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
         : t.dashboard.stopped;
 
       return (
-        <div className="dashboard-board">
+        <div className="dashboard-board" data-sky={sky}>
           {banners}
 
           {/* ── Hero: headline over a horizon; the sun is the switch ── */}
@@ -343,8 +352,26 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
             </div>
           </section>
           {autoTuneError && <p role="alert" className="text-xs text-rose-300">{autoTuneError}</p>}
-          <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="dashboard-tuning">
+            <div className="flex items-center gap-1.5" role="group" aria-label={copy('Цвет горизонта','Колір горизонту','Horizon colour')}>
+              <span className="text-[11px] text-ink3 mr-1">{copy('Горизонт','Горизонт','Horizon')}</span>
+              {[
+                ['theme',copy('Как в теме','Як у темі','Match theme')],
+                ['lagoon',copy('Лагуна','Лагуна','Lagoon')],
+                ['iris',copy('Сирень','Бузок','Lilac')],
+                ['coral',copy('Коралл','Корал','Coral')],
+              ].map(([key,title]) => <button type="button" className="sky-choice" key={key}
+                data-sky={key} aria-pressed={sky===key} aria-label={title} title={title}
+                onClick={() => {
+                  setSky(key);
+                  try { localStorage.setItem('dashboard.sky',key); } catch { /* optional */ }
+                }}>{sky===key && <Check size={12}/>}</button>)}
+            </div>
             <AutoTuneGoalSelect value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning || isTransitioning} />
+            {previous && <button type="button" className="basis-full text-left text-xs text-accent hover:underline"
+              disabled={isAutoTuning || isTransitioning} onClick={() => onStartStrategy(previous.id)}>
+              ↶ {copy('Вернуть стратегию','Повернути стратегію','Restore strategy')} · {previous.name}
+            </button>}
           </div>
 
           {/* ── What to unblock ── */}

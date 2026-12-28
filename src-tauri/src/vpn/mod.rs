@@ -241,7 +241,7 @@ async fn subscription(
                 opts.agent
                     .clone()
                     .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "zapret2-gui/1.7.4".into()),
+                    .unwrap_or_else(|| "zapret2-gui/1.7.5".into()),
             )
             .timeout(Duration::from_secs(
                 opts.timeout.unwrap_or(15).clamp(1, 120),

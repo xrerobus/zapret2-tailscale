@@ -14,12 +14,12 @@ const cycleCode = compile('src/utils/watchdog.ts');
 // Exercise the actual modal's pure screening rules, without loading React.
 const screenSource = ts.createSourceFile('AutoTuneModal.tsx', read('src/components/AutoTuneModal.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const screenFunctions = ['screenStatusRank', 'compareScreenResults', 'measured', 'isViableScreen', 'selectFinalists',
-  'statusScore', 'probeGoalScore', 'confirmsGoal', 'compareGoalResults'];
+  'statusScore', 'probeGoalScore', 'confirmsGoal', 'compareGoalResults', 'duoCandidates'];
 const screenDeclarations = screenSource.statements.filter(node => ts.isFunctionDeclaration(node) && screenFunctions.includes(node.name?.text));
 assert.equal(screenDeclarations.length, screenFunctions.length);
 const screenModule = { exports: {} };
 vm.runInNewContext(ts.transpileModule(screenDeclarations.map(node => node.getText(screenSource)).join('\n')
-  + '\nObject.assign(exports, { selectFinalists, probeGoalScore, confirmsGoal, compareGoalResults });', {
+  + '\nObject.assign(exports, { selectFinalists, probeGoalScore, confirmsGoal, compareGoalResults, duoCandidates });', {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports: screenModule.exports, AUTO_TUNE_FINALIST_LIMIT: 8, AUTO_TUNE_DEFAULT_GOAL: 'all' });
 
@@ -199,6 +199,19 @@ const probe = (id, youtube, discord, cdn = discord, ms = [100, 100, 100]) => ({
   strategy_id: id, engine_running: true, error: null,
   youtube_status: youtube, discord_status: discord, voice_status: cdn,
   youtube_ms: ms[0], discord_ms: ms[1], voice_ms: ms[2],
+});
+await check('duo: only complementary, measured templates can be paired', () => {
+  const yt = probe('kinlay0-exp1','operational','blocked');
+  const ds = probe('kinlay0-exp2','blocked','operational');
+  const pairs = (...rows) => Array.from(goals.duoCandidates(rows, []));
+  assert.deepEqual(pairs(yt,ds), ['duo:kinlay0-exp1:kinlay0-exp2']);
+  assert.deepEqual(pairs(yt,ds,{...yt, strategy_id:'other', discord_status:'operational',voice_status:'operational'}), []);
+  assert.deepEqual(pairs(yt,{...ds,voice_status:'blocked'}), []);
+  assert.deepEqual(pairs(yt,{...ds,engine_running:false}), []);
+  assert.deepEqual(pairs({...yt,strategy_id:'custom'},ds), []);
+  assert.deepEqual(pairs(yt,{...ds,error:'ENGINE_CHANGED'}), []);
+  assert.equal(goals.duoCandidates([yt,{...ds,discord_status:'blocked'}],[ds]).length,0);
+  assert.equal(goals.duoCandidates([yt],[ds]).length,1);
 });
 const matrix = [
   probe('youtube-only', 'operational', 'blocked'),

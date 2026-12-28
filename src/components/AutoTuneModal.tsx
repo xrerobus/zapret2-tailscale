@@ -97,6 +97,30 @@ export const AUTO_TUNE_CANDIDATES = [
 export type AutoTuneGoal = 'youtube' | 'discord' | 'all';
 export const AUTO_TUNE_DEFAULT_GOAL: AutoTuneGoal = 'all';
 
+function duoEnabled() {
+  try { return localStorage.getItem('autotune.duo') !== 'off'; } catch { return true; }
+}
+
+export function duoCandidates(full: StrategyProbeResult[], screens: StrategyScreenResult[]): string[] {
+  if (full.some(r => confirmsGoal(r, 'all'))) return [];
+  // A full probe supersedes its earlier, lighter screen, even on failure.
+  const rows = new Map<string, StrategyScreenResult | StrategyProbeResult>();
+  for (const r of [...screens, ...full]) {
+    if (r.strategy_id.startsWith('kinlay0-')) rows.set(r.strategy_id, r);
+  }
+  const valid = [...rows.values()].filter(measured);
+  const youtube = valid.filter(r => r.youtube_status === 'operational')
+    .sort((a,b) => Number('voice_status' in b) - Number('voice_status' in a)
+      || (a.youtube_ms ?? Infinity) - (b.youtube_ms ?? Infinity));
+  const discord = valid.filter(r => r.discord_status === 'operational'
+      && (!('voice_status' in r) || r.voice_status === 'operational'))
+    .sort((a,b) => Number('voice_status' in b) - Number('voice_status' in a)
+      || (a.discord_ms ?? Infinity) - (b.discord_ms ?? Infinity));
+  const pairs = youtube.flatMap((yt,i) => discord.flatMap((ds,j) => yt === ds ? [] :
+    [{ id: `duo:${yt.strategy_id}:${ds.strategy_id}`, rank: i+j }]));
+  return pairs.sort((a,b) => a.rank-b.rank).map(p => p.id);
+}
+
 function statusScore(status: ProbeStatus): number {
   return status === 'operational' ? 2 : status === 'degraded' ? 1 : 0;
 }
@@ -112,8 +136,10 @@ export function AutoTuneGoalSelect({ value, onChange, disabled }: {
   onChange: (goal: AutoTuneGoal) => void;
   disabled?: boolean;
 }) {
-  const { t } = useI18n();
-  return <label className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink3">
+  const { t, language } = useI18n();
+  const [mix, setMix] = useState(duoEnabled);
+  return <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink3">
+    <label className="flex items-center gap-1.5">
     <span>{t.diagnostics.autoTuneGoalLabel}</span>
     <select value={value} disabled={disabled}
       onChange={event => onChange(event.target.value as AutoTuneGoal)}
@@ -122,7 +148,27 @@ export function AutoTuneGoalSelect({ value, onChange, disabled }: {
       <option value="youtube">{t.diagnostics.autoTuneGoalYoutube}</option>
       <option value="discord">{t.diagnostics.autoTuneGoalDiscord}</option>
     </select>
-  </label>;
+    </label>
+    {value === 'all' && <label className="flex items-center gap-1.5 cursor-pointer rounded-control border border-line bg-cardin px-2 py-1">
+      <input type="checkbox" className="accent-accent" disabled={disabled} checked={mix}
+        onChange={e => {
+          setMix(e.target.checked);
+          try { localStorage.setItem('autotune.duo', e.target.checked ? 'on' : 'off'); } catch { /* optional */ }
+        }}/>
+      <Sparkles size={12} className="text-sun2" aria-hidden="true"/>
+      {({ru:'Комбинировать стратегии',uk:'Поєднувати стратегії',en:'Combine strategies'})[language]}
+    </label>}
+    {value === 'all' && mix && <details className="basis-full text-ink4">
+      <summary className="cursor-pointer hover:text-ink2">
+        {({ru:'Как работает подбор пары?',uk:'Як працює підбір пари?',en:'How are pairs selected?'})[language]}
+      </summary>
+      <p className="mt-1 max-w-md leading-relaxed">
+        {({ru:'Если одного пресета не хватает, проверим до трёх пар из коллекции kinlay0. Берём правило YouTube из одного пресета, а Discord и остальные правила из другого. Запускать результат решаете вы.',
+           uk:'Якщо одного пресета замало, перевіримо до трьох пар kinlay0. Правило YouTube беремо з одного пресета, Discord та решту правил з іншого. Ви самі вирішуєте, що запустити.',
+           en:'If no preset passes, we test up to three kinlay0 pairs. One preset supplies the YouTube rule, the other supplies Discord and the remaining rules. You choose whether to start it.'})[language]}
+      </p>
+    </details>}
+  </div>;
 }
 
 /** Ranked finalists after screening, in addition to early confirmations. */
@@ -229,7 +275,8 @@ export function useAutoTune({
   onNavigateTab,
   onError,
 }: UseAutoTuneOptions): UseAutoTuneResult {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
+  const duoLabel = ({ru:'Комбинация',uk:'Комбінація',en:'Combination'})[language];
   const reportError = useCallback(
     (message: string | null) => {
       onError?.(message);
@@ -239,7 +286,7 @@ export function useAutoTune({
 
   const [isAutoTuning, setIsAutoTuning] = useState(false);
   const [autoTuneProgress, setAutoTuneProgress] = useState<{
-    phase: "screen" | "final";
+    phase: "screen" | "final" | "duo";
     index: number;
     total: number;
     id: string;
@@ -504,6 +551,17 @@ export function useAutoTune({
         const perfect = await confirmCandidate(id, false);
         if (aborted || (fastModeRef.current && perfect)) break;
       }
+      if (!aborted && !autoTuneCancelRef.current && goal === 'all' && duoEnabled()) {
+        const ids = duoCandidates(results, screened);
+        const pairs = ids.length ? await invoke<string[]>('compatible_duos', { ids }) : [];
+        for (const [index, id] of pairs.entries()) {
+          if (!await canContinue()) { aborted = true; break; }
+          const names = id.split(':').slice(1).map(key => screened.find(s => s.strategy_id === key)?.strategy_name ?? key);
+          setAutoTuneProgress({ phase: 'duo', index: index+1, total: pairs.length, id: names.join(' + ') });
+          probedAny = true;
+          if (await confirmCandidate(id, false) || aborted) break;
+        }
+      }
     } catch (err) {
       aborted = true;
       reportError(formatErrorMessage(err));
@@ -549,7 +607,10 @@ export function useAutoTune({
     setIsAutoTuneModalOpen(false);
   }, []);
 
-  const sortedProbeResults = React.useMemo(() => [...(probeResults ?? [])].sort((a, b) => compareGoalResults(a, b, runGoal)), [probeResults, runGoal]);
+  const sortedProbeResults = React.useMemo(() => (probeResults ?? [])
+    .filter(r => !r.strategy_id.startsWith('duo:') || confirmsGoal(r,'all'))
+    .sort((a, b) => compareGoalResults(a, b, runGoal)), [probeResults, runGoal]);
+  const duoAttempts = probeResults?.filter(r => r.strategy_id.startsWith('duo:')) ?? [];
   const autoTuneWinner = sortedProbeResults.find(r => measured(r) && probeGoalScore(r, runGoal) > 0) ?? null;
   const evidence = sortedProbeResults.length ? sortedProbeResults : screenResults;
   const offerClassifier = shouldOfferClassifier(evidence, autoTuneWinner);
@@ -591,11 +652,13 @@ export function useAutoTune({
                   <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent" />
                   <span>
                     {autoTuneProgress ? <>
-                      {autoTuneProgress.phase === 'screen' ? t.diagnostics.autoTuneScreening : t.diagnostics.autoTuneFinal}{' '}
+                      {autoTuneProgress.phase === 'duo' ? duoLabel : autoTuneProgress.phase === 'screen' ? t.diagnostics.autoTuneScreening : t.diagnostics.autoTuneFinal}{' '}
                       {autoTuneProgress.index}/{autoTuneProgress.total}: {autoTuneProgress.id}
                     </> : t.diagnostics.checking}
                   </span>
                 </div>
+                {autoTuneProgress && <progress className="block h-1.5 w-full accent-accent" aria-label={t.diagnostics.autoTuneModalTitle}
+                  max={autoTuneProgress.total} value={autoTuneProgress.index}/>}
                 <label className="flex items-center gap-3 cursor-pointer">
                   <input
                     type="checkbox"
@@ -616,6 +679,12 @@ export function useAutoTune({
             ) : (
               <>
                 <div className="mt-3 text-xs text-ink3">{t.diagnostics.autoTuneDesc}</div>
+                {!!duoAttempts.length && <div role="status" className="mt-3 rounded-panel border border-line bg-cardin p-3 text-xs text-ink2">
+                  <Sparkles className="mr-1 inline text-sun2" size={14}/>
+                  {duoAttempts.some(r => confirmsGoal(r,'all'))
+                    ? ({ru:'Комбинация прошла все три проверки. Проверьте видео и голосовой канал после запуска.',uk:'Комбінація пройшла три перевірки. Перевірте відео та голосовий канал.',en:'Combination passed all three checks. Try video and voice after starting.'})[language]
+                    : ({ru:'Ни одна комбинация не прошла все проверки. Ниже обычные стратегии.',uk:'Жодна комбінація не пройшла всі перевірки.',en:'No combination passed every check. Showing individual strategies.'})[language]}
+                </div>}
                 <p className="mt-2 text-[11px] leading-relaxed text-ink4">{t.diagnostics.autoTuneScope}</p>
                 {autoTuneWinner && !confirmsGoal(autoTuneWinner, runGoal) && (
                   <p role="status" className="mt-2 text-xs text-ink2">{t.diagnostics.autoTunePartial}</p>

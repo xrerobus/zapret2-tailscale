@@ -981,7 +981,11 @@ impl Supervisor {
         // mutation, so a rejected start leaves a running engine untouched.
         // The None path (tray/autostart/first run) keeps its compatibility
         // fallback below, with logging.
-        let strategies = discover_strategies()?;
+        let mut strategies = discover_strategies()?;
+        let requested = strategy_id.clone().or_else(|| crate::platform::settings::settings_snapshot().last_strategy_id.clone());
+        if let Some(id) = requested {
+            crate::engine::duo::include(&mut strategies, &id);
+        }
         if let Some(ref id) = strategy_id {
             if !strategies.iter().any(|s| &s.id == id) {
                 let msg = format!("Неизвестная стратегия: {}", id);
@@ -1275,6 +1279,7 @@ impl Supervisor {
         let tunnel_applied = if is_custom_args
             || active_id == "zapret2-ru-ultimate"
             || crate::engine::imported_strategies::is_imported(&active_id)
+            || crate::engine::duo::pair(&active_id).is_some()
             || target_strat
                 .as_ref()
                 .map_or(false, |s| s.category == "custom")
@@ -2569,6 +2574,15 @@ impl Supervisor {
         auto: Option<&str>,
         list_path: &dyn Fn(&str) -> String,
     ) -> Vec<String> {
+        Self::build_template_args(imported, None, auto, list_path)
+    }
+
+    fn build_template_args(
+        imported: &crate::engine::imported_strategies::ImportedStrategy,
+        donor: Option<&crate::engine::imported_strategies::ImportedStrategy>,
+        auto: Option<&str>,
+        list_path: &dyn Fn(&str) -> String,
+    ) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "--wf-tcp-out=80,443,2053,2083,2087,2096,8443".into(),
             "--wf-udp-out=443,19294-19344,50000-50100".into(),
@@ -2576,12 +2590,22 @@ impl Supervisor {
             "--lua-init=@zapret-antidpi.lua".into(),
             "--lua-init=@zapret-auto.lua".into(),
         ];
-        for name in imported.blobs {
+        let mut blobs = imported.blobs.to_vec();
+        if let Some(yt) = donor {
+            for name in yt.blobs {
+                if !blobs.contains(name) { blobs.push(name); }
+            }
+        }
+        for name in blobs {
             if let Some(file) = crate::engine::imported_strategies::blob_file(name) {
                 args.push(format!("--blob={}:@{}", name, file));
             }
         }
         for (index, (slug, profile_args)) in imported.profiles.iter().enumerate() {
+            let profile_args = donor
+                .filter(|_| *slug == "youtube")
+                .and_then(|yt| yt.profiles.iter().find(|(s, _)| s == slug))
+                .map_or(profile_args, |(_, args)| args);
             // The first profile already exists. Opening another leaves an empty filter.
             let header = if index == 0 { "name" } else { "new" };
             args.push(format!("--{header}={slug}"));
@@ -3063,7 +3087,8 @@ impl Supervisor {
         // collection's .bat files (engine::imported_strategies). The
         // list resolution mirrors branch 4's l() exactly: the bundled
         // copy under bin/lists wins over the user lists directory.
-        if let Some(imported) = crate::engine::imported_strategies::find(strat_id) {
+        let duo = crate::engine::duo::pair(strat_id);
+        if let Some(imported) = crate::engine::imported_strategies::find(strat_id).or_else(|| duo.map(|(_, ds)| ds)) {
             let auto = if settings.auto_hostlist_enabled {
                 Some(auto_hostlist_path(&lists_dir))
             } else {
@@ -3076,7 +3101,10 @@ impl Supervisor {
                     lists_dir.join(file).to_string_lossy().replace('\\', "/")
                 }
             };
-            return Ok(Self::build_imported_args(imported, auto.as_deref(), &l));
+            return Ok(match duo {
+                Some((yt, _)) => Self::build_template_args(imported, Some(yt), auto.as_deref(), &l),
+                None => Self::build_imported_args(imported, auto.as_deref(), &l),
+            });
         }
 
         let target_strategy = strategies.iter().find(|s| s.id == strat_id);
@@ -5260,6 +5288,47 @@ mod tests {
         let imported = crate::engine::imported_strategies::find(id)
             .unwrap_or_else(|| panic!("unknown imported strategy {}", id));
         Supervisor::build_imported_args(imported, auto, &|f| format!("lists/{}", f))
+    }
+
+    #[test]
+    fn duo_preserves_base_sections_and_resolves_only_bundled_templates() {
+        use crate::engine::{duo, imported_strategies::all};
+        for bad in ["duo:custom:kinlay0-exp1", "duo:kinlay0-exp1:kinlay0-exp1",
+                    "duo:kinlay0-exp1:kinlay0-exp2:other", "duo:--new=x:foo"] {
+            assert!(duo::pair(bad).is_none());
+        }
+        let mut count = 0;
+        for yt in all() {
+            for ds in all() {
+                let id = format!("duo:{}:{}", yt.id, ds.id);
+                if duo::pair(&id).is_none() { continue; }
+                count += 1;
+                let args = Supervisor::build_template_args(ds, Some(yt), Some("auto.txt"), &|f| format!("lists/{f}"));
+                let base = imported_test_args(ds.id, Some("auto.txt"));
+                let donor = imported_test_args(yt.id, None);
+                for (slug, _) in ds.profiles {
+                    let source = if *slug == "youtube" { &donor } else { &base };
+                    assert_eq!(section_of(&args, slug), section_of(source, slug), "{id}");
+                }
+                let blobs: Vec<_> = args.iter().filter(|a| a.starts_with("--blob=")).collect();
+                assert_eq!(blobs.len(), blobs.iter().collect::<std::collections::HashSet<_>>().len());
+                #[cfg(windows)]
+                if count <= 3 {
+                    if let Some(exe) = std::env::var_os("ZAPRET_TEST_ENGINE") {
+                        use std::os::windows::process::CommandExt;
+                        let dry = Supervisor::build_template_args(ds, Some(yt), None, &|f| format!("lists/{f}"));
+                        let out = std::process::Command::new(exe)
+                            .env("__COMPAT_LAYER", "RunAsInvoker")
+                            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin"))
+                            .creation_flags(0x08000000).args(["--dry-run", "--wf-raw-filter=false"])
+                            .args(&dry).output().unwrap();
+                        assert!(out.status.success(), "{id}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                    }
+                }
+            }
+        }
+        assert!(count > 0);
+        eprintln!("Verified {count} compatible recipes");
     }
 
     /// The `--new=<slug>` section span of a built argument list.
