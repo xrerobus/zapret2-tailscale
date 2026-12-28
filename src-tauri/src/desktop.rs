@@ -697,6 +697,7 @@ async fn main() {
             vpn::vpn_connect,
             vpn::vpn_stop,
             vpn::vpn_ping,
+            vpn::vpn_processes,
             vpn::vpn_remove,
             warp_usque::warp_usque_status,
             warp_usque::warp_usque_register,

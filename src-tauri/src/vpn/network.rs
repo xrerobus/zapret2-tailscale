@@ -1,0 +1,182 @@
+use super::*;
+use std::net::Ipv4Addr;
+use tokio::io::AsyncWriteExt;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    pub engine: String,
+    pub port: u16,
+    mtu: u16,
+    stack: String,
+    local_dns: bool,
+    dns: Ipv4Addr,
+    ipv6: bool,
+    strict: bool,
+    lan: bool,
+    sniff: bool,
+    exclusions: Vec<String>,
+    http: bool,
+}
+impl Network {
+    pub fn external(&self) -> bool {
+        matches!(self.engine.as_str(), "xray" | "tun2proxy")
+    }
+    pub fn validate(&self, tun: bool) -> Result<(), String> {
+        if !matches!(
+            self.engine.as_str(),
+            "proxy" | "sing" | "xray" | "tun2proxy"
+        ) || tun != (self.engine != "proxy")
+            || self.port == 0
+            || !(1280..=9000).contains(&self.mtu)
+            || !matches!(self.stack.as_str(), "system" | "mixed" | "gvisor")
+        {
+            return Err("Проверьте режим, порт и MTU".into());
+        }
+        if self.external() && (self.lan || self.local_dns || !self.exclusions.is_empty()) {
+            return Err("Локальная сеть и системный DNS доступны в sing-box".into());
+        }
+        Ok(())
+    }
+    pub fn configure(&self, cfg: &mut Value) {
+        if !self.http {
+            cfg["inbounds"][0]["type"] = json!("socks");
+        }
+        let rules = cfg["route"]["rules"].as_array_mut().unwrap();
+        if !self.sniff {
+            rules.retain(|r| r["action"] != "sniff");
+        }
+        if !self.exclusions.is_empty() {
+            rules.push(json!({"ip_cidr":self.exclusions,"outbound":"direct"}));
+        }
+        if self.lan {
+            rules.push(json!({"ip_is_private":true,"outbound":"direct"}));
+        }
+        if self.engine != "sing" {
+            return;
+        }
+        let nic = &mut cfg["inbounds"][1];
+        nic["mtu"] = json!(self.mtu);
+        nic["stack"] = json!(self.stack);
+        nic["strict_route"] = json!(self.strict);
+        if !self.ipv6 {
+            nic["address"] = json!(["172.29.254.1/30"]);
+        }
+        cfg["dns"]["servers"][0]["server"] = json!(self.dns);
+        if self.local_dns {
+            cfg["dns"]["final"] = json!("bootstrap");
+        }
+    }
+    fn xray_config(&self, endpoint: Ipv4Addr) -> Value {
+        // Each sibling prefix covers addresses differing at the first nonmatching bit.
+        let mut routes: Vec<String> = (0..32)
+            .map(|i| {
+                let bit = 1u32 << (31 - i);
+                let net = (u32::from(endpoint) ^ bit) & !(bit - 1);
+                format!("{}/{}", Ipv4Addr::from(net), i + 1)
+            })
+            .collect();
+        let mut gateways = vec!["172.29.253.1/30"];
+        if self.ipv6 {
+            routes.push("::/0".into());
+            gateways.push("fdfe:dcba:9875::1/126");
+        }
+        json!({"log":{"loglevel":"none"},"inbounds":[{"protocol":"tun","settings":{
+            "name":"Zapret2Xray","mtu":self.mtu,"gateway":gateways,"dns":[self.dns],
+            "autoSystemRoutingTable":routes,"autoSystemWfpBlockLeak":["dns"]
+        }}],"outbounds":[{"protocol":"socks","settings":{"address":"127.0.0.1","port":self.port}}]})
+    }
+    pub async fn start(&self, ss: &mut Session, ip: Ipv4Addr) -> Result<(), String> {
+        let xray = self.engine == "xray";
+        let name = if xray { "Zapret2Xray" } else { "Zapret2Proxy" };
+        let exe = binary(if xray {
+            "xray-masque/xray.exe"
+        } else {
+            "tun2proxy/tun2proxy-bin.exe"
+        })
+        .ok_or("Нет выбранного ядра TUN")?;
+        let mut c = command(&exe);
+        if xray {
+            c.args(["run", "-config", "stdin:", "-format", "json"])
+                .stdin(std::process::Stdio::piped());
+        } else {
+            c.args([
+                "--setup",
+                "--tun",
+                name,
+                "--proxy",
+                &format!("socks5://127.0.0.1:{}", self.port),
+                "--bypass",
+                &ip.to_string(),
+                "--mtu",
+                &self.mtu.to_string(),
+                "--dns",
+                "over-tcp",
+                "--dns-addr",
+                &self.dns.to_string(),
+                "--exit-on-fatal-error",
+            ]);
+            if self.ipv6 {
+                c.arg("--ipv6-enabled");
+            }
+        }
+        let mut child = launch(&mut c, &ss.job)?;
+        if xray {
+            child
+                .stdin
+                .take()
+                .ok_or("stdin")?
+                .write_all(self.xray_config(ip).to_string().as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        ss.children.push(child);
+        let ready=super::checks::powershell(r#"for($i=0;$i -lt 20;$i++){
+        if(Get-NetRoute -InterfaceAlias $env:VPN_TEST_HOST -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.DestinationPrefix -match '/[01]$'}){'ready';exit 0}
+        Start-Sleep -Milliseconds 250
+        }"#,name).await?;
+        if ready != "ready" || ss.dead() {
+            return Err(format!("{}: TUN не запустился", self.engine));
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "local xray"]
+    fn xray_tun_check() {
+        use std::io::Write;
+        let n = Network {
+            engine: "xray".into(),
+            port: 2080,
+            mtu: 1500,
+            stack: "mixed".into(),
+            local_dns: false,
+            dns: Ipv4Addr::new(1, 1, 1, 1),
+            ipv6: true,
+            strict: true,
+            lan: false,
+            sniff: true,
+            exclusions: vec![],
+            http: true,
+        };
+        let mut child = std::process::Command::new(binary("xray-masque/xray.exe").unwrap())
+            .args(["run", "-test", "-config", "stdin:", "-format", "json"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                n.xray_config(Ipv4Addr::new(192, 0, 2, 1))
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}

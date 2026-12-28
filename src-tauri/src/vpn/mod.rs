@@ -159,17 +159,27 @@ pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
         json!({"domains":bypass.0,"processes":bypass.1,"profiles":list,"active":lock.as_ref().map(|(id,_)|id),"port":lock.as_ref().map(|(_,s)|s.port),"tun":lock.as_ref().is_some_and(|(_,s)|s.pause.is_some()),"error":state.vpn.error.lock().clone()}),
     )
 }
-async fn subscription(mut text: String, allow_http: bool) -> Result<Vec<Profile>, String> {
+#[derive(Deserialize,Default)]
+pub struct Download {
+    agent: Option<String>,
+    timeout: Option<u64>,
+    proxy: Option<bool>,
+}
+async fn subscription(mut text: String, allow_http: bool, opts:Download, port:Option<u16>) -> Result<Vec<Profile>, String> {
     const MAX: usize = 2 * 1024 * 1024;
     let http = text.trim().starts_with("http://");
     if http && !allow_http {
         return Err("Подтвердите загрузку подписки по HTTP".into());
     }
     if http || text.trim().starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .user_agent("zapret2-gui/1.7.2")
-            .timeout(Duration::from_secs(15))
+        let mut builder = reqwest::Client::builder().no_proxy();
+        if opts.proxy.unwrap_or(false){
+            let port=port.ok_or("Подключите VPN для загрузки через прокси")?;
+            builder=builder.proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|_|"Proxy")?);
+        }
+        let client = builder
+            .user_agent(opts.agent.filter(|v|!v.trim().is_empty()).unwrap_or_else(||"zapret2-gui/1.7.3".into()))
+            .timeout(Duration::from_secs(opts.timeout.unwrap_or(15).clamp(1,120)))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "HTTP")?;
@@ -216,8 +226,10 @@ pub async fn vpn_import(
     state: State<'_, AppState>,
     text: String,
     allow_http: Option<bool>,
+    download: Option<Download>,
 ) -> Result<usize, String> {
-    let incoming = subscription(text, allow_http.unwrap_or(false)).await?;
+    let port=state.vpn.session.lock().as_ref().map(|(_,s)|s.port);
+    let incoming = subscription(text, allow_http.unwrap_or(false),download.unwrap_or_default(),port).await?;
     let _g = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
     let mut list = profiles()?;
@@ -243,17 +255,9 @@ pub async fn vpn_remove(state: State<'_, AppState>, id: usize) -> Result<(), Str
     list.remove(id);
     save(&list)
 }
-#[tauri::command]
-pub async fn vpn_ping(id: usize) -> Result<u64, String> {
-    let list = profiles()?;
-    let addr = list.get(id).ok_or("Нет профиля")?.address()?;
-    let t = Instant::now();
-    tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(addr))
-        .await
-        .map_err(|_| "TCP timeout")?
-        .map_err(|_| "TCP недоступен")?;
-    Ok(t.elapsed().as_millis() as u64)
-}
+mod network;
+mod checks;
+pub use checks::*;
 #[tauri::command]
 pub async fn vpn_stop(state: State<'_, AppState>) -> Result<(), String> {
     let rev = state.start_gate.write().await;
@@ -270,6 +274,8 @@ pub async fn vpn_connect(
     tun: bool,
     domains: Vec<String>,
     processes: Vec<String>,
+    apps: Option<AppRules>,
+    network: Option<network::Network>,
 ) -> Result<(), String> {
     let mut rev = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
@@ -290,7 +296,15 @@ pub async fn vpn_connect(
         return Err("MTProto открывается в Telegram".into());
     }
     let mut ss = Session::new()?;
-    let port = available(2080)?;
+    let external = network.as_ref().is_some_and(network::Network::external);
+    if let Some(net) = &network { net.validate(tun)?; }
+    let endpoint = if external {
+        if !domains.is_empty() || !processes.is_empty() || apps.as_ref().is_some_and(|a| !a.blocked.is_empty() || a.mode != "system") {
+            return Err("Для правил приложений и доменов выберите sing-box".into());
+        }
+        Some(p.address()?.0.parse::<std::net::Ipv4Addr>().map_err(|_|"Для этого TUN нужен IPv4 сервера. Для домена выберите sing-box")?)
+    } else {None};
+    let port = available(network.as_ref().map_or(2080, |n| n.port))?;
     let tmp = dir().join("active-masque.json");
     let result = async {
         let (node, bypass) = if xray::supported(&p.kind, &p.node)
@@ -323,8 +337,15 @@ pub async fn vpn_connect(
         } else {
             (p.node.clone(), None)
         };
-        let cfg = config(node, tun, port, bypass, domains.clone(), processes.clone());
-        ss.sing(&state, &mut rev, cfg, tun, port).await
+        let mut cfg = config(node, tun && !external, port, bypass, domains.clone(), processes.clone());
+        if let Some(net) = &network { net.configure(&mut cfg); }
+        if let Some(apps) = apps { apps.apply(&mut cfg)?; }
+        ss.sing(&state, &mut rev, cfg, tun, port).await?;
+        if let (Some(net),Some(ip))=(&network,endpoint){
+            net.start(&mut ss,ip).await?;
+            if blocked(&state).await {return Err("TUN остановлен из-за Exit Node".into())}
+        }
+        Ok::<(),String>(())
     }
     .await;
     if let Err(e) = result {
@@ -424,6 +445,9 @@ mod tests {
                     )
                 }
                 check(&cfg, &p.kind);
+                let mut routed = cfg;
+                AppRules { mode: "only".into(), selected: vec![r"C:\Apps\One.exe".into()], blocked: vec![r"C:\Apps\Two.exe".into()] }.apply(&mut routed).unwrap();
+                check(&routed, &p.kind);
             }
         }
         fn check(cfg: &Value, name: &str) {
@@ -454,7 +478,7 @@ mod link_tests {
     use super::*;
     #[tokio::test]
     async fn http_needs_confirmation() {
-        assert!(subscription("http://example.invalid/".into(), false)
+        assert!(subscription("http://example.invalid/".into(), false, Download::default(),None)
             .await
             .err()
             .unwrap()
@@ -469,7 +493,7 @@ mod link_tests {
         let Some(path) = std::env::var_os("ZAPRET_SUBSCRIPTION_TEST_FILE") else {
             return;
         };
-        let data = subscription(fs::read_to_string(path).unwrap(), true)
+        let data = subscription(fs::read_to_string(path).unwrap(), true, Download::default(),None)
             .await
             .unwrap();
         eprintln!("Imported {} entries", data.len());

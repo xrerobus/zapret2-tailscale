@@ -1,0 +1,226 @@
+use super::*;
+
+#[derive(Deserialize)]
+pub struct AppRules {
+    pub mode: String,
+    pub selected: Vec<String>,
+    pub blocked: Vec<String>,
+}
+impl AppRules {
+    pub(super) fn apply(self, cfg: &mut Value) -> Result<(), String> {
+        let only = self.mode == "only";
+        if only && self.selected.is_empty() {
+            return Err("Выберите приложения для VPN".into());
+        }
+        if only {
+            cfg["route"]["final"] = json!("direct");
+        }
+        let rules = cfg["route"]["rules"].as_array_mut().ok_or("route")?;
+        if !self.blocked.is_empty() {
+            rules.insert(0, json!({"process_path":self.blocked,"action":"reject"}));
+        }
+        if self.mode != "system" && !self.selected.is_empty() {
+            rules.push(
+                json!({"process_path":self.selected,"outbound":if only{"vpn"}else{"direct"}}),
+            );
+        }
+        Ok(())
+    }
+}
+pub(super) async fn powershell(script: &str, host: &str) -> Result<String, String> {
+    let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let out = tokio::time::timeout(
+        Duration::from_secs(9),
+        command(&exe)
+            .env("VPN_TEST_HOST", host)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdout(std::process::Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| "Timeout")?
+    .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("Windows API error".into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+#[tauri::command]
+pub async fn vpn_processes() -> Result<Vec<String>, String> {
+    let out=powershell(r#"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+Get-Process | ForEach-Object { $_.Path } | Where-Object { $_ -like '*.exe' } | Sort-Object -Unique"#,"").await?;
+    Ok(out.lines().map(String::from).collect())
+}
+#[derive(Deserialize)]
+pub struct Probe {
+    timeout: Option<u64>,
+    kind: String,
+    mode: String,
+    url: String,
+}
+async fn via_proxy(
+    state: &AppState,
+    p: &Profile,
+    opts: &Probe,
+    session: &mut Session,
+) -> Result<u64, String> {
+    if p.kind == "MTProto" {
+        return Err("MTProto · TCP / ICMP".into());
+    }
+    let url = reqwest::Url::parse(opts.url.trim()).map_err(|_| "URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("HTTP(S) URL".into());
+    }
+    let port = available(0)?;
+    if xray::supported(&p.kind, &p.node) {
+        xray::start(session, &p.node, port).await?
+    } else if p.kind == "MASQUE" {
+        let file = tempfile::Builder::new()
+            .suffix(".json")
+            .tempfile_in(dir())
+            .map_err(|e| e.to_string())?;
+        serde_json::to_writer(file.as_file(), &p.node).map_err(|e| e.to_string())?;
+        session.usque(file.path(), port, false).await?;
+    } else {
+        let mut rev = 0;
+        session
+            .sing(
+                state,
+                &mut rev,
+                config(p.node.clone(), false, port, None, vec![], vec![]),
+                false,
+                port,
+            )
+            .await?;
+    }
+    measure_http(port, opts, url).await
+}
+async fn measure_http(port: u16, opts: &Probe, url: reqwest::Url) -> Result<u64, String> {
+    let proxy =
+        reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(opts.timeout.unwrap_or(7).clamp(1,60)))
+        .pool_max_idle_per_host(if opts.mode == "keepalive" { 1 } else { 0 })
+        .build()
+        .map_err(|_| "HTTP client")?;
+    let mut best = None;
+    let mut error = String::from("Timeout");
+    for _ in 0..if opts.mode == "default" { 1 } else { 2 } {
+        let request = if opts.kind == "HEAD" {
+            client.head(url.clone())
+        } else {
+            client.get(url.clone())
+        };
+        let now = Instant::now();
+        match request.send().await {
+            Ok(mut r) if r.status().is_success() => {
+                let ms = now.elapsed().as_millis() as u64;
+                best = Some(best.map_or(ms, |b: u64| b.min(ms)));
+                if opts.mode == "keepalive" {
+                    let mut size = 0;
+                    while let Ok(Some(chunk)) = r.chunk().await {
+                        size += chunk.len();
+                        if size > 1048576 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(r) => error = r.status().to_string(),
+            Err(e) => error = e.without_url().to_string(),
+        }
+    }
+    best.ok_or(error)
+}
+#[tauri::command]
+pub async fn vpn_ping(
+    state: State<'_, AppState>,
+    id: usize,
+    probe: Option<Probe>,
+) -> Result<u64, String> {
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(10);
+    let _permit = LIMIT.acquire().await.map_err(|_| "Busy")?;
+    ensure_not_exiting(&state)?;
+    let list = profiles()?;
+    let p = list.get(id).ok_or("Нет профиля")?;
+    let addr = p.address()?;
+    if let Some(opts) = probe {
+        match opts.kind.as_str(){
+            "ICMP"=>return powershell("$r=[Net.NetworkInformation.Ping]::new().Send($env:VPN_TEST_HOST,4000); if($r.Status -eq 'Success'){$r.RoundtripTime}",addr.0).await?.parse().map_err(|_|"ICMP timeout".into()),
+            "GET"|"HEAD"=>{
+                let mut session=Session::new()?;
+                let result=via_proxy(&state,p,&opts,&mut session).await;
+                session.stop().await;
+                return result
+            },
+            _=>{}
+        }
+    }
+    let t = Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| "TCP timeout")?
+        .map_err(|_| "TCP недоступен")?;
+    Ok(t.elapsed().as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn proxy_request_modes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (mode, connections, requests) in
+            [("default", 1, 1), ("double", 2, 1), ("keepalive", 1, 2)]
+        {
+            for kind in ["GET", "HEAD"] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = tokio::spawn(async move {
+                    for _ in 0..connections {
+                        let (mut sock, _) = listener.accept().await.unwrap();
+                        let mut hello = [0; 3];
+                        sock.read_exact(&mut hello).await.unwrap();
+                        assert_eq!(hello, [5, 1, 0]);
+                        sock.write_all(&[5, 0]).await.unwrap();
+                        let mut header = [0; 5];
+                        sock.read_exact(&mut header).await.unwrap();
+                        assert_eq!(header[3], 3);
+                        let mut dest = vec![0; header[4] as usize + 2];
+                        sock.read_exact(&mut dest).await.unwrap();
+                        assert_eq!(&dest[..dest.len() - 2], b"probe.invalid");
+                        sock.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                            .await
+                            .unwrap();
+                        for _ in 0..requests {
+                            let mut buf = vec![];
+                            while !buf.ends_with(b"\r\n\r\n") {
+                                buf.push(sock.read_u8().await.unwrap())
+                            }
+                            assert!(buf.starts_with(format!("{kind} /ping ").as_bytes()));
+                            sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                                .await
+                                .unwrap();
+                        }
+                    }
+                });
+                let opts = Probe {
+                    timeout: None,
+                    kind: kind.into(),
+                    mode: mode.into(),
+                    url: "http://probe.invalid/ping".into(),
+                };
+                measure_http(port, &opts, opts.url.parse().unwrap())
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), server)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+    }
+}

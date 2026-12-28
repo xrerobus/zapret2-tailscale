@@ -7,3 +7,22 @@
 .vpn-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vpn-row .t-btn { padding: 6px 9px; }
 .vpn-view .warp-card { flex-shrink: 0; }
+.vpn-options fieldset { display:grid; gap:12px; min-width:0; margin-top:12px; padding:12px; border:1px solid #8884; border-radius:12px; font-size:13px }
+.vpn-options label,.vpn-path { display:flex; align-items:center; gap:10px; cursor:pointer; overflow-wrap:anywhere }
+.vpn-options input[type=radio],.vpn-options input[type=checkbox] { accent-color:rgb(var(--sun-2)); flex:none }
+.vpn-options .t-input { min-width:0; flex:1 }
+.vpn-options input[type=number] { max-width:80px }
+.vpn-options .warp-actions { margin-top:6px; flex-wrap:wrap }
+.vpn-path { margin-top:6px; padding:8px; background:#8881; border-radius:8px }
+.vpn-path div { flex:1; min-width:0 }
+.vpn-path small { display:block; opacity:.72 }
+.vpn-picker { overflow:auto; max-height:220px }
+.vpn-picker label { padding:8px; font-size:12px }
+.vpn-picker label:hover { background:#8882 }
+.vpn-dialog { width:min(660px,94vw); max-height:86vh; padding:0 22px 22px; overflow:auto; background:var(--color-card,#202127); color:var(--color-ink,#eee) }
+.vpn-dialog .warp-head { position:sticky; top:0; z-index:2; padding:15px 0; background:inherit; font-weight:600 }
+.vpn-dialog details { margin-top:14px; padding:12px; border:1px solid #8884; border-radius:12px }
+.vpn-dialog summary { font-weight:500 }
+.vpn-dialog .vpn-options input[type=number] { max-width:110px; margin-left:auto }
+.vpn-view select.t-input { width:auto; min-width:155px }
+.vpn-view select.t-input option,.vpn-view optgroup { background:var(--color-card,#202127); color:var(--color-ink,#eee) }

@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { loadOptions, VpnOptions } from "./VpnOptions";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Shield, Trash2, Upload } from "lucide-react";
+import { Shield, Trash2, Upload, Settings2, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import "./warp.css";
 import "./vpn.css";
+import { Connection, NetworkFields, readNetwork } from "./VpnNetwork";
 
 type Status = { domains: string[]; processes: string[]; profiles: { kind: string; name: string }[]; active: number | null; port: number | null; tun: boolean; error?: string };
 const parts = (s: string) => s.split(/[,;\n]/).map(v => v.trim()).filter(Boolean);
@@ -20,19 +22,38 @@ export default function VpnView() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [tun, setTun] = useState(false);
-  const [domains, setDomains] = useState("");
-  const [processes, setProcesses] = useState("");
+  const settings=useRef<HTMLDialogElement>(null);
+  const title={ru:"Настройки VPN",uk:"Налаштування VPN",en:"VPN settings"}[language];
+  const [net,setNet]=useState(readNetwork);
+  const update=(patch:Partial<typeof net>)=>{
+    const next={...net,...patch};
+    setNet(next);
+    localStorage.setItem("vpn.network.v1",JSON.stringify(next));
+  };
+  const {domains,processes}=net;
+  const tun=net.engine!=="proxy";
   const [ping, setPing] = useState<Record<number, string>>({});
+  const [options,setOptions]=useState(loadOptions);
+  const [errors,setErrors]=useState<Record<number,string>>({});
+  const measure=async(id:number)=>{
+    setPing(old=>({...old,[id]:"…"}));
+    let result="—", reason="";
+    try {result=await invoke<number>("vpn_ping",{id,probe:options.probe})+" ms";}
+    catch(e){reason=String(e);}
+    setErrors(old=>({...old,[id]:reason}));
+    setPing(old=>({...old,[id]:result}));
+  };
+  const measureAll=async()=>{
+    const queue=status?.profiles.map((_,id)=>id)??[];
+    await Promise.all(Array.from({length:options.probe.count},async()=>{
+      while(queue.length) await measure(queue.shift()!);
+    }));
+  };
   const refresh = useCallback(async () => {
     try {
       const current = await invoke<Status>("vpn_status");
       setStatus(current);
-      if (current.active !== null) {
-        setTun(current.tun);
-        setDomains(current.domains.join(", "));
-        setProcesses(current.processes.join(", "));
-      }
+
     } catch (e) { setError(String(e)); }
   }, []);
   useEffect(() => {
@@ -45,6 +66,7 @@ export default function VpnView() {
     try { await fn(); } catch (e) { setError(String(e)); }
     finally { await refresh(); setBusy(false); }
   };
+  const latency=(id:number)=>Number.isFinite(parseFloat(ping[id]))?parseFloat(ping[id]):Infinity;
   const active = status?.active != null;
   const http = text.trim().startsWith("http://");
   const warning = {ru:"HTTP передаёт адрес подписки и ключи без шифрования. Загрузить напрямую?",en:"HTTP transfers the subscription URL and keys without encryption. Download directly?",uk:"HTTP передає адресу підписки та ключі без шифрування. Завантажити напряму?"}[language];
@@ -79,7 +101,7 @@ export default function VpnView() {
             return;
           }
           if (http && !window.confirm(warning)) return;
-          const count = await invoke<number>("vpn_import", { text, allowHttp: http });
+          const count = await invoke<number>("vpn_import", { text, allowHttp: http, download:{agent:net.agent,timeout:net.timeout,proxy:net.proxy} });
           setText(""); setNotice(l[10] + " · " + count);
         })}>{happ ? happButton : l[0]}</button>
         <span className="warp-note">{happ ? happHelp : http ? warning : notice || l[11]}</span>
@@ -87,32 +109,41 @@ export default function VpnView() {
     </section>
     <section className="t-card warp-card">
       <div className="warp-actions items-center">
-        {[false, true].map(v => <button key={String(v)} aria-pressed={mode === v} disabled={busy || active} className={"t-btn " + (mode === v ? "t-btn-accent-soft" : "t-btn-ghost")} onClick={() => setTun(v)}>{v ? "TUN" : "SOCKS5 / HTTP"}</button>)}
-        <span className="warp-note">{mode ? l[12] : "127.0.0.1:2080"}</span>
+        <Connection net={net} update={update} locked={active||busy}/>
+        <button className="t-btn t-btn-ghost" onClick={()=>settings.current?.showModal()}><Settings2 size={16}/>{title}</button>
+        <span className="warp-note">{mode ? l[12] : "127.0.0.1:"+(status?.port??net.port)}</span>
       </div>
+      <dialog ref={settings} aria-labelledby="vpn-title" className="vpn-dialog m-auto rounded-2xl border border-line bg-card text-ink shadow-2xl backdrop:bg-black/60">
+        <header className="warp-head"><h2 id="vpn-title">{title}</h2><button aria-label="Close" className="t-btn t-btn-ghost" onClick={()=>settings.current?.close()}><X size={18}/></button></header>
+        {active&&<small>{l[4]} VPN → {title}</small>}
+        {error&&<div className="warp-err">{error}</div>}
+        <NetworkFields net={net} update={update} locked={active||busy}/>
+      <VpnOptions value={options} active={active} busy={busy} fail={setError} change={next=>{
+        if(next.probe!==options.probe){setPing({});setErrors({});}
+        setOptions(next);
+        localStorage.setItem("vpn.options.v1",JSON.stringify(next));
+      }}/>
       <details>
         <summary>{l[5]}</summary>
         <div className="vpn-fields">
-          <label>{l[6]}<input className="t-input" placeholder="example.org, example.net" disabled={active || busy} value={domains} onChange={e => setDomains(e.target.value)}/></label>
-          <label>{l[7]}<input className="t-input" placeholder="app.exe, game.exe" disabled={active || busy} value={processes} onChange={e => setProcesses(e.target.value)}/></label>
+          <label>{l[6]}<input className="t-input" placeholder="example.org, example.net" disabled={active || busy} value={domains} onChange={e => update({domains:e.target.value})}/></label>
+          <label>{l[7]}<input className="t-input" placeholder="app.exe, game.exe" disabled={active || busy} value={processes} onChange={e => update({processes:e.target.value})}/></label>
         </div>
       </details>
+      </dialog>
     </section>
     <section className="t-card warp-card">
       <h2 className="warp-section-title">{l[8]} · {status?.profiles.length ?? 0}</h2>
-      {status?.profiles.map((p,id) => <div key={id} className="vpn-row">
+      <button className="t-btn t-btn-ghost self-start" disabled={busy || !status?.profiles.length} onClick={()=>run(measureAll)}>{{ru:"Проверить все",uk:"Перевірити всі",en:"Test all"}[language]} · {options.probe.kind}</button>
+      {status?.profiles.map((p,id)=>({p,id})).sort((a,b)=>net.sort==="name"?a.p.name.localeCompare(b.p.name):net.sort==="ping"?latency(a.id)-latency(b.id):a.id-b.id).map(({p,id}) => <div key={id} className="vpn-row">
         <strong>{p.kind}</strong><span title={p.name}>{p.name}</span>
-        <button className="t-btn t-btn-ghost" disabled={busy} onClick={() => run(async () => {
-          let result = "—";
-          try { result = (await invoke<number>("vpn_ping", { id })) + " ms"; } catch { /* UDP-only servers may have no TCP listener */ }
-          setPing(old => ({ ...old, [id]: result }));
-        })}>TCP {ping[id] ?? "↻"}</button>
+        <button className="t-btn t-btn-ghost" title={errors[id]} disabled={busy} onClick={()=>run(()=>measure(id))}>{options.probe.kind} {ping[id] ?? "↻"}</button>
         {p.kind === "MTProto" ? <button className="t-btn t-btn-primary" disabled={busy} onClick={() => run(() => invoke("vpn_telegram", { id }))}>Telegram ↗</button> :
         <button className="t-btn t-btn-primary" disabled={busy || (active && status.active !== id)} onClick={() => run(() =>
-          active ? invoke("vpn_stop") : invoke("vpn_connect", { id, tun, domains: parts(domains), processes: parts(processes) })
+          active ? invoke("vpn_stop") : invoke("vpn_connect", { id, tun, domains: parts(domains), processes: parts(processes), apps: options.apps, network: {...net, exclusions:parts(net.exclusions), localDns:net.engine==="sing" && net.localDns, lan:["proxy","sing"].includes(net.engine) && net.lan} })
         )}>{status.active === id ? l[4] : l[3]}</button>}
         <button aria-label={l[9]} className="t-btn t-btn-ghost" disabled={busy || active} onClick={() => {
-          if (window.confirm(l[9])) void run(async () => { await invoke("vpn_remove", { id }); setPing({}); });
+          if (window.confirm(l[9])) void run(async () => { await invoke("vpn_remove", { id }); setPing({}); setErrors({}); });
         }}><Trash2 size={15}/></button>
       </div>)}
     </section>
