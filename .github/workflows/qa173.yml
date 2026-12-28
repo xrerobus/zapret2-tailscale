@@ -20,15 +20,19 @@ jobs:
           NODES: ${{ secrets.TS_QA_NODES }}
         run: |
           function Read-Egress([string]$url) {
-            $lines = curl.exe -fsS --noproxy '*' --max-time 8 $url 2>$null
-            if ($LASTEXITCODE) {return ''}
-            return [string]($lines | Where-Object { $_ -like 'ip=*' } | Select-Object -First 1)
+            $v=if($url -eq '6'){'-6'}else{'-4'}
+            $servers=if($url -eq '6'){@('https://api64.ipify.org','https://icanhazip.com')}else{@('https://api.ipify.org','https://icanhazip.com','https://ifconfig.me/ip')}
+            foreach($server in $servers){
+              $answer=curl.exe $v -fsS --noproxy '*' --max-time 6 $server 2>$null
+              if($LASTEXITCODE -eq 0 -and $answer -and [Net.IPAddress]::TryParse(([string]$answer).Trim(),[ref]$null)){return ([string]$answer).Trim()}
+            }
+            return ''
           }
-          $four='https://1.1.1.1/cdn-cgi/trace'
-          $six='https://[2606:4700:4700::1111]/cdn-cgi/trace'
+          $four='4'
+          $six='6'
           $base=Read-Egress $four
           $native=Read-Egress $six
-          if (!$base) {throw 'IPv4 baseline missing'}
+          Write-Host "QA IPv4 baseline $([bool]$base)"
           Write-Host "QA native IPv6 $([bool]$native)"
           $index=0
           $failed=0
@@ -45,7 +49,7 @@ jobs:
               $exit=(tailscale status --json | ConvertFrom-Json).ExitNodeStatus
               $selected=$exit.Online -and ($exit.ID -eq $peer[0].ID)
               $out=Read-Egress $four
-              $changed=$out -and ($out -ne $base)
+              $changed=$base -and $out -and ($out -ne $base)
               $via6=Read-Egress $six
               $same6=$native -and ($native -eq $via6)
               Clear-DnsClientCache
