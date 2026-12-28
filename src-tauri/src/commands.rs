@@ -91,10 +91,12 @@ pub async fn apply_exit_node(
     backend: &crate::svc_client::SupervisorBackend,
     target: Option<String>,
 ) -> Result<(), String> {
+    static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _switch=SWITCH.lock().await;
     if let Some(ref node) = target {
         backend.pause_for_exit_node().await?;
         if let Err(e) = crate::tailscale::cli::set_exit_node(Some(node)).await {
-            let _ = backend.cancel_exit_node_pause().await;
+            // The guard owns the pause until status confirms the previous node is gone.
             return Err(e);
         }
         Ok(())

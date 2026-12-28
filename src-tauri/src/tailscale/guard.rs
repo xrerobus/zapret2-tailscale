@@ -106,7 +106,7 @@ impl ExitGuardMachine {
     /// Rolls back [`arm_manual_pause`] if the CLI call failed.
     /// Returns true when the bypass should be started again.
     pub fn cancel_manual_pause(&mut self) -> bool {
-        if self.paused && self.resume_pending {
+        if self.manual_unconfirmed && self.paused && self.resume_pending {
             self.paused = false;
             self.resume_pending = false;
             self.exit_node_active = false;
@@ -232,6 +232,7 @@ pub async fn observe_exit_node() -> (ExitObservation, Option<String>) {
         }
         Err(err) => {
             let obs = match err.kind {
+                CliErrorKind::NotInstalled if !cli::is_installed() => return (ExitObservation::ServiceDown,None),
                 CliErrorKind::NotInstalled | CliErrorKind::ServiceDown => {
                     ExitObservation::ServiceDown
                 }
@@ -244,6 +245,7 @@ pub async fn observe_exit_node() -> (ExitObservation, Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn confirmed_pause_is_not_rolled_back(){let mut m=ExitGuardMachine::default();m.on_tick(ExitObservation::Active,true,Instant::now());assert!(!m.cancel_manual_pause());assert!(m.blocks_start());}
     use super::*;
 
     fn tick(m: &mut ExitGuardMachine, obs: ExitObservation, running: bool, ms: u64) -> GuardAction {

@@ -154,6 +154,7 @@ impl WarpUsqueManager {
             op: tokio::sync::Mutex::new(()),
         }
     }
+    pub fn reset(&self)->Result<(),String>{let mut inner=self.inner.lock();if inner.session.is_some(){return Err("Отключите WARP".into())}for name in ["config.json","pending.json","prefs.json","prefs.tmp"]{let path=warp_dir().join(name);if path.exists(){std::fs::remove_file(path).map_err(|e|e.to_string())?;}}inner.prefs=WarpPrefs::default();inner.warp=None;inner.last_error=None;Ok(())}
     fn config_path(&self) -> PathBuf {
         warp_dir().join("config.json")
     }
@@ -372,7 +373,7 @@ impl ManagedSidecar for WarpUsqueManager {
 pub async fn warp_usque_status(
     state: tauri::State<'_, crate::commands::AppState>,
 ) -> Result<WarpStatusView, String> {
-    let exit_active = blocked(&state).await;
+    let exit_active = actual_exit(&state).await;
     Ok(state.warp_usque.view(exit_active))
 }
 
@@ -488,7 +489,7 @@ pub async fn warp_usque_start(state: tauri::State<'_, AppState>) -> Result<WarpS
         i.last_error = None;
         i.warp = None;
     }
-    Ok(w.view(blocked(&state).await))
+    Ok(w.view(actual_exit(&state).await))
 }
 #[tauri::command]
 pub async fn warp_usque_stop(state: tauri::State<'_, AppState>) -> Result<WarpStatusView, String> {
@@ -501,14 +502,14 @@ pub async fn warp_usque_stop(state: tauri::State<'_, AppState>) -> Result<WarpSt
     if proxy {
         reload_filter(&state, &mut rev, None).await?
     }
-    Ok(state.warp_usque.view(blocked(&state).await))
+    Ok(state.warp_usque.view(actual_exit(&state).await))
 }
 #[tauri::command]
 pub async fn warp_usque_refresh_trace(
     state: tauri::State<'_, AppState>,
 ) -> Result<WarpStatusView, String> {
     let w = &state.warp_usque;
-    let view = w.view(blocked(&state).await);
+    let view = w.view(actual_exit(&state).await);
     if let Some(pid) = view.pid {
         let result = trace(view.proxy.as_deref()).await;
         let mut i = w.inner.lock();

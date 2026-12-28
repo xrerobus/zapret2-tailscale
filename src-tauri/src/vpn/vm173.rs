@@ -1,10 +1,22 @@
 use super::*;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn mock(port: u16) -> tokio::task::JoinHandle<()> {
+    let server = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = server.accept().await {
+            tokio::spawn(async move {
+                let _=async {let mut h=[0;2]; c.read_exact(&mut h).await?; c.read_exact(&mut vec![0;h[1] as usize]).await?;c.write_all(&[5,0]).await?;let mut r=[0;4];c.read_exact(&mut r).await?;let n=match r[3]{1=>4,4=>16,_=>c.read_u8().await? as usize};c.read_exact(&mut vec![0;n+2]).await?;c.write_all(&[5,0,0,1,127,0,0,1,0,80]).await?;let mut buf=[0;4096];c.read(&mut buf).await?;c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\nip=mock\r\n").await }.await;
+            });
+        }
+    })
+}
 async fn trace(path: &std::path::Path, port: Option<u16>) -> Option<String> {
     let mut c = command(path);
     c.args([
         "-4",
-        "-fsS",
+        "-sS",
         "--max-time",
         "6",
         "--noproxy",
@@ -13,27 +25,26 @@ async fn trace(path: &std::path::Path, port: Option<u16>) -> Option<String> {
     if let Some(port) = port {
         c.args(["--proxy", &format!("socks5h://127.0.0.1:{port}")]);
     }
-    let out = c.arg("https://1.1.1.1/cdn-cgi/trace").output().await.ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|s| s.strip_prefix("ip=").map(String::from))
+    let out = c.arg("http://1.1.1.1/cdn-cgi/trace").output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        if out.stdout.ends_with(b"ip=mock\r\n") {
+            "mock"
+        } else {
+            "direct"
+        }
+        .into(),
+    )
 }
 #[tokio::test]
 #[ignore]
 async fn isolated_vm() {
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-    let url = std::env::var("QA_URL").unwrap();
-    assert!(!url.is_empty());
-    let data = subscription(url, true, Download::default(), None)
-        .await
-        .expect("download");
-    eprintln!("QA profiles {}", data.len());
-    let p = data
-        .iter()
-        .find(|p| p.kind == "VLESS" && p.node["transport"]["type"].is_null())
-        .or_else(|| data.iter().find(|p| p.kind == "VLESS"))
-        .unwrap();
-    let ip:std::net::Ipv4Addr = p.address().unwrap().0.parse().expect("requires ipv4");
+    let endpoint = available(0).unwrap();
+    let mut relay = mock(endpoint).await;
+    let ip = std::net::Ipv4Addr::new(192, 0, 2, 100);
     let temp = tempfile::tempdir().unwrap();
     let a = temp.path().join("a.exe");
     let b = temp.path().join("b.exe");
@@ -53,8 +64,10 @@ async fn isolated_vm() {
         let mut ss = Session::new().unwrap();
         let port = available(0).unwrap();
         let net:network::Network=serde_json::from_value(json!({"engine":engine,"port":port,"mtu":1500,"stack":"mixed","localDns":false,"dns":"1.1.1.1","ipv6":true,"strict":true,"lan":false,"sniff":true,"exclusions":[],"http":true})).unwrap();
-        let mut cfg = config(p.node.clone(), !net.external(), port, None, vec![], vec![]);
+        let mut cfg = config(socks(endpoint), !net.external(), port, None, vec![], vec![]);
         net.configure(&mut cfg);
+        cfg["route"]["find_process"] = json!(true);
+        let _api = manager::api(&mut cfg).unwrap();
         AppRules {
             mode: if mode == "block" { "system" } else { mode }.into(),
             selected: vec![a.display().to_string()],
@@ -84,13 +97,24 @@ async fn isolated_vm() {
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let (one, two) = tokio::join!(trace(&a, None), trace(&b, None));
+        if engine == "sing" && mode == "system" {
+            relay.abort();
+            let _ = relay.await;
+            let lost = trace(&a, None).await.is_none();
+            relay = mock(endpoint).await;
+            let back = trace(&a, None).await.as_deref() == Some("mock");
+            eprintln!("QA kill={lost} reconnect={back}");
+            if !lost || !back {
+                failed += 1
+            }
+        }
         ss.stop().await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let restored = trace(&a, None).await.as_ref() == Some(&direct);
         let classify = |v: Option<String>| match v {
             None => "blocked",
             Some(x) if x == direct => "direct",
-            Some(x) if x == ip.to_string() => "vpn",
+            Some(x) if x == "mock" => "vpn",
             Some(_) => "other",
         };
         let pair = (classify(one), classify(two));

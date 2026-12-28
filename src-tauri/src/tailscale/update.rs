@@ -166,16 +166,6 @@ pub fn verify_msi_signature(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// The official tray auto-starts from the common Startup folder; this app owns the UI, so drop the shortcut.
-fn remove_tray_autostart() {
-    if let Ok(program_data) = std::env::var("ProgramData") {
-        let _ = std::fs::remove_file(
-            std::path::Path::new(&program_data)
-                .join(r"Microsoft\Windows\Start Menu\Programs\StartUp\Tailscale.lnk"),
-        );
-    }
-}
-
 fn update_work_dir() -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("zapret2-ts-update-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -346,9 +336,8 @@ pub async fn install_tailscale_update() -> Result<TailscaleUpdateStatus, String>
         if !ready {
             return Err("Tailscale service did not come back after update".into());
         }
-        let _ = crate::tailscale::cli::set_self_update_flags().await;
-        let _ = crate::tailscale::cli::run_cli(&["set".into(), "--auto-update=false".into()], Duration::from_secs(10)).await;
-        remove_tray_autostart();
+
+
         Ok::<(), String>(())
     }
     .await;

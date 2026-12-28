@@ -321,7 +321,7 @@ pub async fn up_and_get_auth_url() -> Result<Option<String>, String> {
             return Ok(None);
         }
     }
-    let _ = set_self_update_flags().await;
+
     let mut cmd = Command::new(&exe);
     cmd.args(["up", "--json"])
         .stdin(std::process::Stdio::null())
@@ -471,23 +471,6 @@ pub async fn prefs_state() -> Option<super::types::TailscalePrefsState> {
     })
 }
 
-/// Managed settings: disable Tailscale self-updates and enable Unattended Mode.
-/// Without Unattended Mode the Windows service stops the backend as soon as
-/// the official tray GUI (or the `tailscale up` CLI) disconnects, which
-/// dropped logins and made the status fall back to "starting".
-pub async fn set_self_update_flags() -> Result<(), String> {
-    let args = vec![
-        "set".to_string(),
-        "--auto-update=false".to_string(),
-        "--update-check=false".to_string(),
-        "--unattended=true".to_string(),
-    ];
-    run_cli(&args, Duration::from_secs(15))
-        .await
-        .map(|_| ())
-        .map_err(|e| e.message)
-}
-
 pub fn validate_auth_key(key: &str) -> Result<String, String> {
     let key = key.trim();
     if key.is_empty() {
@@ -529,7 +512,7 @@ pub async fn up_with_auth_key(key: &str) -> Result<(), String> {
         }
     }
     // Keep the daemon running after this CLI process exits.
-    let _ = set_self_update_flags().await;
+
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

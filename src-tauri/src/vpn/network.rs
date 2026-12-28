@@ -6,6 +6,10 @@ use tokio::io::AsyncWriteExt;
 #[serde(rename_all = "camelCase")]
 pub struct Network {
     pub engine: String,
+    #[serde(default)]
+    pub protect: bool,
+    #[serde(default)]
+    pub reconnect: bool,
     pub port: u16,
     mtu: u16,
     stack: String,
@@ -32,6 +36,11 @@ impl Network {
             || !matches!(self.stack.as_str(), "system" | "mixed" | "gvisor")
         {
             return Err("Проверьте режим, порт и MTU".into());
+        }
+        if self.protect && (self.engine != "sing" || !self.ipv6 || !self.strict || self.local_dns) {
+            return Err(
+                "Kill Switch требует sing-box, IPv6, строгую маршрутизацию и удалённый DNS".into(),
+            );
         }
         if self.external() && (self.lan || self.local_dns || !self.exclusions.is_empty()) {
             return Err("Локальная сеть и системный DNS доступны в sing-box".into());
@@ -150,6 +159,8 @@ mod tests {
         use std::io::Write;
         let n = Network {
             engine: "xray".into(),
+            protect: false,
+            reconnect: false,
             port: 2080,
             mtu: 1500,
             stack: "mixed".into(),

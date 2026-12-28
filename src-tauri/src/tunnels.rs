@@ -85,6 +85,7 @@ pub async fn snapshot(s: &AppState) -> Result<crate::engine::supervisor::Supervi
         .await
         .map_err(|_| "Таймаут службы")?
 }
+pub async fn actual_exit(s:&AppState)->bool{snapshot(s).await.is_ok_and(|v|v.exit_guard.exit_node_active)}
 pub async fn blocked(s: &AppState) -> bool {
     snapshot(s)
         .await
@@ -134,15 +135,9 @@ impl Pause {
         self.strategy.is_some()
     }
     pub async fn resume(self, s: &AppState, revision: u32) -> Result<(), String> {
-        if let Some(id) = self.strategy {
-            if revision == self.revision
-                && !blocked(s).await
-                && snapshot(s).await?.state == SupervisorState::Stopped
-            {
-                let b = s.backend.read().clone();
-                b.start(Some(id), None).await?;
-            }
-        }
+        if self.revision!=revision || self.strategy.is_none(){return Ok(())}
+        if blocked(s).await { *s.vpn.pending.lock()=Some(self);return Ok(()) }
+        if snapshot(s).await?.state==SupervisorState::Stopped {let b=s.backend.read().clone();b.start(self.strategy,None).await?;}
         Ok(())
     }
 }

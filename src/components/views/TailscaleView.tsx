@@ -177,6 +177,7 @@ export const TailscaleView: React.FC = () => {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [authKey, setAuthKey] = useState("");
 
+  const edited=useRef(new Set<keyof PrefsDraft>());
   const mounted = useRef(true);
   const busyRef = useRef(false);
   busyRef.current = busy !== null || updateBusy;
@@ -195,7 +196,7 @@ export const TailscaleView: React.FC = () => {
       setStatus(next);
       setError(null);
       // Do not overwrite the user's unsaved edits on background polls.
-      setDraft((prev) => (prev ? prev : next.prefs ? draftFromPrefs(next.prefs) : null));
+      setDraft(prev=>{if(!next.prefs)return prev;const fresh=draftFromPrefs(next.prefs);if(prev)for(const key of edited.current)Object.assign(fresh,{[key]:prev[key]});return fresh;});
       setLoading(false);
     } catch (e) {
       if (!mounted.current) return;
@@ -428,6 +429,7 @@ export const TailscaleView: React.FC = () => {
       const next = await invoke<TailscaleStatus>("get_tailscale_status");
       if (!mounted.current) return;
       setStatus(next);
+      edited.current.clear();
       setDraft(next.prefs ? draftFromPrefs(next.prefs) : null);
       setNote(ts.prefsSaved);
       void notifyUser(ts.title, ts.prefsSaved);
@@ -454,6 +456,7 @@ export const TailscaleView: React.FC = () => {
       draft.unattended !== prefs.unattended);
 
   const setDraftField = <K extends keyof PrefsDraft>(key: K, value: PrefsDraft[K]) => {
+    edited.current.add(key);
     setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
   };
 

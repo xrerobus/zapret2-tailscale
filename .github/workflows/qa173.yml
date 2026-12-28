@@ -1,7 +1,7 @@
 name: Isolated VPN QA
 on:
   push:
-    branches: [qa/windows-vpn-173]
+    branches: [qa/windows-vpn-174]
 permissions:
   contents: read
 jobs:
@@ -28,7 +28,5 @@ jobs:
         run: ./scripts/setup_tunnels.ps1
       - name: Verify
         timeout-minutes: 6
-        env:
-          QA_URL: ${{ secrets.ZV173_QA_URL }}
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor -- isolated_vm --ignored --nocapture

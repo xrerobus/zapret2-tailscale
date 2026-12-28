@@ -1,6 +1,8 @@
 //! Serialized Tailscale state, CLI output parsing and IPC-facing views.
 
 use std::collections::HashMap;
+fn nullable<'de,T:Deserialize<'de>+Default,D:serde::Deserializer<'de>>(d:D)->Result<T,D::Error>{Ok(Option::<T>::deserialize(d)?.unwrap_or_default())}
+fn version_field<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<String>,D::Error>{Ok(serde_json::Value::deserialize(d)?.as_str().map(str::to_owned))}
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +13,7 @@ pub struct RawStatus {
     pub backend_state: String,
     #[serde(rename = "AuthURL")]
     pub auth_url: String,
-    #[serde(rename = "TailscaleIPs")]
+    #[serde(rename = "TailscaleIPs", deserialize_with="nullable")]
     pub tailscale_ips: Vec<String>,
     #[serde(rename = "Self")]
     pub self_node: Option<RawNode>,
@@ -21,13 +23,13 @@ pub struct RawStatus {
     pub magic_dns_suffix: String,
     #[serde(rename = "Health")]
     pub health: Option<Vec<String>>,
-    #[serde(rename = "Peer")]
+    #[serde(rename = "Peer", deserialize_with="nullable")]
     pub peer: HashMap<String, RawNode>,
     #[serde(rename = "ExitNodeStatus")]
     pub exit_node_status: Option<RawExitNodeStatus>,
     #[serde(rename = "Version")]
     pub version: Option<String>,
-    #[serde(rename = "ClientVersion")]
+    #[serde(rename = "ClientVersion", deserialize_with="version_field")]
     pub client_version: Option<String>,
 }
 
@@ -39,8 +41,9 @@ pub struct RawNode {
     pub host_name: String,
     #[serde(rename = "DNSName")]
     pub dns_name: String,
-    #[serde(rename = "TailscaleIPs")]
+    #[serde(rename = "TailscaleIPs", deserialize_with="nullable")]
     pub tailscale_ips: Vec<String>,
+    #[serde(rename="OS",alias="Os")]
     pub os: String,
     pub online: Option<bool>,
     pub active: Option<bool>,
@@ -61,7 +64,7 @@ pub struct RawExitNodeStatus {
     #[serde(rename = "ID")]
     pub id: String,
     pub online: bool,
-    #[serde(rename = "TailscaleIPs")]
+    #[serde(rename = "TailscaleIPs", deserialize_with="nullable")]
     pub tailscale_ips: Vec<String>,
 }
 
@@ -307,3 +310,5 @@ impl From<(RawStatus, Option<String>, ExitGuardView)> for TailscaleView {
         }
     }
 }
+
+#[cfg(test)] #[test] fn status_nulls(){let r:RawStatus=serde_json::from_str(r#"{"TailscaleIPs":null,"Peer":null,"Self":{"OS":"windows"},"ClientVersion":{"RunningLatest":true}}"#).unwrap();assert_eq!(r.self_node.unwrap().os,"windows");}

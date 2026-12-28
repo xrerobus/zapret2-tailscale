@@ -247,13 +247,17 @@ async fn main() {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let state = handle.state::<AppState>();
                     if commands::ensure_not_exiting(&state).is_err() { break; }
-                    if !state.warp_usque.is_running() && !state.vpn.active() { continue; }
+                    if !state.warp_usque.is_running() && !state.vpn.active() && state.vpn.pending.lock().is_none() { continue; }
                     let mut rev = state.start_gate.write().await;
                     if commands::ensure_not_exiting(&state).is_err() { break; }
                     state.warp_usque.monitor(&state, &mut rev).await;
                     state.vpn.monitor(&state, *rev).await;
+                    let pending = state.vpn.pending.lock().take();
+                    if let Some(p) = pending { let _=p.resume(&state,*rev).await; }
                 }
             });
+            let auto=app.handle().clone();
+            tauri::async_runtime::spawn(async move {loop{tokio::time::sleep(std::time::Duration::from_secs(60)).await;let s=auto.state::<AppState>();if commands::ensure_not_exiting(&s).is_err(){break} vpn::refresh_due(&s).await;}});
             // The main window is built here, not from tauri.conf.json:
             // on Windows the WebView2 data folder must follow the
             // interactive session user when the process token belongs
@@ -296,6 +300,11 @@ async fn main() {
             let window = window_builder.build()?;
             #[cfg(windows)]
             {
+                window.with_webview(|wv| unsafe {
+                    use windows_core::Interface;
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
+                    if let Ok(settings)=wv.controller().CoreWebView2().and_then(|v|v.Settings()).and_then(|v|v.cast::<ICoreWebView2Settings4>()) {let _=settings.SetIsGeneralAutofillEnabled(false);let _=settings.SetIsPasswordAutosaveEnabled(false);}
+                })?;
                 gui_instance::track_minimize(&window);
                 if is_autostart {
                     gui_instance::set_view_visible(window.as_ref(), false)?;
@@ -427,9 +436,6 @@ async fn main() {
             supervisor.set_event_sink(sink.clone());
             // Tailscale managed settings + daily update check (24h interval).
             tauri::async_runtime::spawn(async {
-                if crate::tailscale::cli::is_installed() {
-                    let _ = crate::tailscale::cli::set_self_update_flags().await;
-                }
                 crate::tailscale::update::auto_check_if_due().await;
             });
             tgproxy.set_event_sink(sink);
@@ -697,6 +703,9 @@ async fn main() {
             vpn::vpn_connect,
             vpn::vpn_stop,
             vpn::vpn_ping,
+            vpn::vpn_manage,
+            vpn::vpn_diagnostics,
+            vpn::vpn_traffic,
             vpn::vpn_processes,
             vpn::vpn_remove,
             warp_usque::warp_usque_status,

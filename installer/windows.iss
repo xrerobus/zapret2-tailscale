@@ -122,35 +122,12 @@ begin
     Result := ExpandConstant('{commonpf32}\Tailscale\tailscale.exe');
 end;
 
-{ Removes the official Tailscale tray from Windows autostart; the exe stays usable. }
-procedure RemoveTailscaleTrayAutostart;
-var
-  Link: String;
-begin
-  Link := ExpandConstant('{commonstartup}\Tailscale.lnk');
-  if FileExists(Link) then DeleteFile(Link);
-  Link := ExpandConstant('{userstartup}\Tailscale.lnk');
-  if FileExists(Link) then DeleteFile(Link);
-end;
-
-{ Blocks Tailscale's own updater so this app owns both update paths. }
-procedure ConfigureTailscale;
-var
-  ExitCode: Integer;
-  Exe: String;
-begin
-  RemoveTailscaleTrayAutostart;
-  Exe := TailscaleExe;
-  if Exe = '' then Exit;
-  Exec(Exe, 'set --auto-update=false --update-check=false', '', SW_HIDE,
-    ewWaitUntilTerminated, ExitCode);
-end;
-
 function InstallTailscale: String;
 var
   ExitCode: Integer;
 begin
   Result := '';
+  if TailscaleExe <> '' then Exit;
 #ifdef TailscaleMsi
   { Reinstalling over the same version is harmless; msiexec returns 3010 when a
     reboot is suggested but the service is already restarted. }
@@ -161,7 +138,7 @@ begin
   else if (ExitCode <> 0) and (ExitCode <> 3010) and (ExitCode <> 1638) then
     Result := CustomMessage('TailscaleError');
 #endif
-  ConfigureTailscale;
+
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -170,6 +147,12 @@ var
 begin
   Result := '';
   ExitCode := -1;
+  if FileExists(ExpandConstant('{app}\configs\app_settings.json')) then begin
+    ForceDirectories(ExpandConstant('{app}\backups'));
+    if not FileCopy(ExpandConstant('{app}\configs\app_settings.json'), ExpandConstant('{app}\backups\settings-' + GetDateTimeString('yyyymmdd-hhnnss', '-', '-') + '.json'), False) then begin
+      Result := 'Settings backup failed'; Exit;
+    end;
+  end;
   if not HasWebView2 then begin
     ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
     if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'),
@@ -191,7 +174,6 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
     SaveStringToFile(ExpandConstant('{app}\installed.txt'), 'zapret2-gui installer v1', False);
-    { Re-apply after a Tailscale upgrade or repair install. }
-    ConfigureTailscale;
+
   end;
 end;

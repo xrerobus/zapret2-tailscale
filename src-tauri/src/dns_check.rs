@@ -509,7 +509,8 @@ mod tests {
     async fn loopback_udp_tcp_and_unreachable() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tcp_port = listener.local_addr().unwrap().port();
         let udp = async {
             let mut buf = [0; 512];
             let (n, from) = socket.recv_from(&mut buf).await.unwrap();
@@ -521,7 +522,7 @@ mod tests {
         let (a, b, _, _) = timeout(DEADLINE, async {
             tokio::join!(
                 run(request(DnsProtocol::Udp, port)),
-                run(request(DnsProtocol::Tcp, port)),
+                run(request(DnsProtocol::Tcp, tcp_port)),
                 udp,
                 tcp
             )
@@ -534,7 +535,7 @@ mod tests {
             assert!(report.system.is_none());
         }
         drop(listener);
-        let failed = run(request(DnsProtocol::Tcp, port)).await.unwrap();
+        let failed = run(request(DnsProtocol::Tcp, tcp_port)).await.unwrap();
         assert_eq!(failed.custom.code.as_deref(), Some("network"));
         let failed = run(request(DnsProtocol::Udp, port)).await.unwrap();
         assert_eq!(failed.custom.code.as_deref(), Some("timeout"));
