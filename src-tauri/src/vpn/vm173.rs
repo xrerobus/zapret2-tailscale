@@ -93,7 +93,8 @@ async fn isolated_vm() {
         let mut ready = wait_ready(&mut child, port).await.is_ok();
         ss.children.push(child);
         if ready && net.external() {
-            ready = net.start(&mut ss, ip).await.is_ok();
+            ready = net.start(&mut ss, ip).await.inspect_err(|e|eprintln!("QA error {e}")).is_ok();
+        }else if ready{ready=network::wait_interface("Zapret2Tunnel").await.inspect_err(|e|eprintln!("QA error {e}")).is_ok();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let (one, two) = tokio::join!(trace(&a, None), trace(&b, None));

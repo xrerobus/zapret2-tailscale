@@ -27,11 +27,11 @@ impl AppRules {
         Ok(())
     }
 }
-pub(super) async fn powershell(script: &str, host: &str) -> Result<String, String> {
+pub(crate) async fn powershell(script: &str, host: &str) -> Result<String, String> {
     let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let out = tokio::time::timeout(
-        Duration::from_secs(9),
+        Duration::from_secs(if host.starts_with("Zapret2"){35}else{9}),
         command(&exe)
             .env("VPN_TEST_HOST", host)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])

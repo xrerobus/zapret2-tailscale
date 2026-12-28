@@ -141,17 +141,38 @@ begin
 
 end;
 
+function BackupSettings: Boolean;
+var
+  SourceDir, BackupDir: String;
+  Item: TFindRec;
+begin
+  Result := True;
+  SourceDir := ExpandConstant('{app}\configs\');
+  BackupDir := ExpandConstant('{app}\backups\') + GetDateTimeString('yyyymmdd-hhnnss-zzz', '-', '-') + '\';
+  if FindFirst(SourceDir + '*.json', Item) then begin
+    try
+      repeat
+        if (Item.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then begin
+          if not ForceDirectories(BackupDir) or not CopyFile(SourceDir + Item.Name, BackupDir + Item.Name, True) then begin
+            Result := False;
+            Exit;
+          end;
+        end;
+      until not FindNext(Item);
+    finally
+      FindClose(Item);
+    end;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
 begin
   Result := '';
   ExitCode := -1;
-  if FileExists(ExpandConstant('{app}\configs\app_settings.json')) then begin
-    ForceDirectories(ExpandConstant('{app}\backups'));
-    if not FileCopy(ExpandConstant('{app}\configs\app_settings.json'), ExpandConstant('{app}\backups\settings-' + GetDateTimeString('yyyymmdd-hhnnss', '-', '-') + '.json'), False) then begin
-      Result := 'Settings backup failed'; Exit;
-    end;
+  if not BackupSettings then begin
+    Result := 'Settings backup failed'; Exit;
   end;
   if not HasWebView2 then begin
     ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');

@@ -39,7 +39,10 @@ foreach ($file in $personal) {
     $expected[$file] = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
 }
 Run-Setup $setup ($installArgs + ('/LOG="' + (Join-Path $testRoot 'upgrade.log') + '"'))
+$backup=Get-ChildItem (Join-Path $appDir 'backups') -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (!$backup) {throw 'No settings backup'}
 foreach ($file in $personal) {
+    if ($file.StartsWith('configs\') -and (Get-FileHash (Join-Path $backup.FullName (Split-Path -Leaf $file))).Hash -ne $expected[$file]) {throw 'Backup mismatch'}
     if ((Get-FileHash -LiteralPath (Join-Path $appDir $file) -Algorithm SHA256).Hash -ne $expected[$file]) { throw "Reinstall changed user data: $file" }
 }
 Run-Setup (Join-Path $appDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="' + (Join-Path $testRoot 'uninstall.log') + '"'))

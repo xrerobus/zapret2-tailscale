@@ -21,7 +21,8 @@ use tauri::State;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Profile {
-    #[serde(default)] source:Option<Source>,
+    #[serde(default)]
+    source: Option<Source>,
     kind: String,
     name: String,
     node: Value,
@@ -49,7 +50,7 @@ impl Profile {
     }
     fn new(kind: &str, name: &str, node: Value) -> Result<Self, String> {
         let mut p = Self {
-            source:None,
+            source: None,
             kind: kind.into(),
             name: name.chars().filter(|c| !c.is_control()).take(100).collect(),
             node,
@@ -96,10 +97,10 @@ fn save(items: &[Profile]) -> Result<(), String> {
 }
 #[derive(Default)]
 pub struct Vpn {
-    relay:Mutex<Option<Relay>>,
-    pub pending:Mutex<Option<Pause>>,
-    api:Mutex<Option<(u16,String)>>,
-    editing:tokio::sync::Mutex<()>,
+    relay: Mutex<Option<Relay>>,
+    pub pending: Mutex<Option<Pause>>,
+    api: Mutex<Option<(u16, String)>>,
+    editing: tokio::sync::Mutex<()>,
     session: Mutex<Option<(usize, Session)>>,
     error: Mutex<Option<String>>,
     bypass: Mutex<(Vec<String>, Vec<String>)>,
@@ -120,8 +121,11 @@ impl Vpn {
             .is_some_and(|(_, s)| s.pause.is_some())
     }
     pub async fn stop(&self) -> Option<Pause> {
-        *self.api.lock()=None;
-        let relay=self.relay.lock().take();if let Some(mut r)=relay {r.close().await;}
+        *self.api.lock() = None;
+        let relay = self.relay.lock().take();
+        if let Some(mut r) = relay {
+            r.close().await;
+        }
         let ss = self.session.lock().take();
         if let Some((_, ss)) = ss {
             let pause = ss.stop().await;
@@ -132,13 +136,22 @@ impl Vpn {
     }
     pub async fn monitor(&self, state: &AppState, rev: u32) {
         let died = self.session.lock().as_mut().is_some_and(|(_, s)| s.dead());
-        let conflict=self.tun() && blocked(state).await;
+        let conflict = self.tun() && blocked(state).await;
         if !died && !conflict {
-            let relay=self.relay.lock().take();
-            if let Some(mut r)=relay {if r.failed(){
-                *self.error.lock()=Some("Транспорт недоступен. Трафик VPN заблокирован".into());
-                if r.retry && r.last.elapsed()>=Duration::from_secs(5){r.close().await;if r.open(state).await.is_ok(){*self.error.lock()=None;}}
-            }*self.relay.lock()=Some(r);}
+            let relay = self.relay.lock().take();
+            if let Some(mut r) = relay {
+                if r.failed().await {
+                    *self.error.lock() =
+                        Some("Транспорт недоступен. Трафик VPN заблокирован".into());
+                    if r.retry && r.last.elapsed() >= Duration::from_secs(5) {
+                        r.close().await;
+                        if r.open(state).await.is_ok() {
+                            *self.error.lock() = None;
+                        }
+                    }
+                }
+                *self.relay.lock() = Some(r);
+            }
         }
         if died || conflict {
             *self.error.lock() = Some(
@@ -169,7 +182,9 @@ impl ManagedSidecar for Vpn {
 pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
     let list: Vec<_> = profiles()?
         .iter()
-        .map(|p| json!({"kind":p.kind,"name":p.name,"group":p.source.as_ref().map(Source::summary)}))
+        .map(
+            |p| json!({"kind":p.kind,"name":p.name,"group":p.source.as_ref().map(Source::summary)}),
+        )
         .collect();
     let lock = state.vpn.session.lock();
     let bypass = state.vpn.bypass.lock();
@@ -177,30 +192,46 @@ pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
         json!({"domains":bypass.0,"processes":bypass.1,"profiles":list,"active":lock.as_ref().map(|(id,_)|id),"port":lock.as_ref().map(|(_,s)|s.port),"tun":lock.as_ref().is_some_and(|(_,s)|s.pause.is_some()),"error":state.vpn.error.lock().clone()}),
     )
 }
-#[derive(Clone,Serialize,Deserialize,Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Download {
-    #[serde(default)] group:Option<String>,
-    #[serde(default)] auto:Option<bool>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    auto: Option<bool>,
     agent: Option<String>,
     timeout: Option<u64>,
     proxy: Option<bool>,
 }
-async fn subscription(mut text: String, allow_http: bool, opts:Download, port:Option<u16>) -> Result<Vec<Profile>, String> {
+async fn subscription(
+    mut text: String,
+    allow_http: bool,
+    opts: Download,
+    port: Option<u16>,
+) -> Result<Vec<Profile>, String> {
     const MAX: usize = 2 * 1024 * 1024;
-    let mut origin=None;
+    let mut origin = None;
     let http = text.trim().starts_with("http://");
     if http && !allow_http {
         return Err("Подтвердите загрузку подписки по HTTP".into());
     }
     if http || text.trim().starts_with("https://") {
         let mut builder = reqwest::Client::builder().no_proxy();
-        if opts.proxy.unwrap_or(false){
-            let port=port.ok_or("Подключите VPN для загрузки через прокси")?;
-            builder=builder.proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|_|"Proxy")?);
+        if opts.proxy.unwrap_or(false) {
+            let port = port.ok_or("Подключите VPN для загрузки через прокси")?;
+            builder = builder.proxy(
+                reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|_| "Proxy")?,
+            );
         }
         let client = builder
-            .user_agent(opts.agent.clone().filter(|v|!v.trim().is_empty()).unwrap_or_else(||"zapret2-gui/1.7.3".into()))
-            .timeout(Duration::from_secs(opts.timeout.unwrap_or(15).clamp(1,120)))
+            .user_agent(
+                opts.agent
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "zapret2-gui/1.7.3".into()),
+            )
+            .timeout(Duration::from_secs(
+                opts.timeout.unwrap_or(15).clamp(1, 120),
+            ))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "HTTP")?;
@@ -212,7 +243,7 @@ async fn subscription(mut text: String, allow_http: bool, opts:Download, port:Op
         if !r.status().is_success() {
             return Err(format!("HTTP {}", r.status()));
         }
-        origin=Some(Source::new(text.trim(),opts,r.headers()));
+        origin = Some(Source::new(text.trim(), opts, r.headers()));
         let mut bytes = vec![];
         while let Some(b) = r.chunk().await.map_err(|_| "Ошибка загрузки")? {
             if bytes.len() + b.len() > MAX {
@@ -225,9 +256,14 @@ async fn subscription(mut text: String, allow_http: bool, opts:Download, port:Op
     if text.len() > MAX {
         return Err("Лимит 2 МБ".into());
     }
-    let mut entries=import::parse(&text)?;
-    if entries.is_empty(){return Err("Подписка пуста".into())}
-    for p in &mut entries{p.source=origin.clone();}Ok(entries)
+    let mut entries = import::parse(&text)?;
+    if entries.is_empty() {
+        return Err("Подписка пуста".into());
+    }
+    for p in &mut entries {
+        p.source = origin.clone();
+    }
+    Ok(entries)
 }
 #[tauri::command]
 pub fn vpn_telegram(id: usize) -> Result<(), String> {
@@ -252,17 +288,23 @@ pub async fn vpn_import(
     allow_http: Option<bool>,
     download: Option<Download>,
 ) -> Result<usize, String> {
-    let _edit=state.vpn.editing.lock().await;
-    let port=state.vpn.session.lock().as_ref().map(|(_,s)|s.port);
-    let incoming = subscription(text, allow_http.unwrap_or(false),download.unwrap_or_default(),port).await?;
+    let _edit = state.vpn.editing.lock().await;
+    let port = state.vpn.session.lock().as_ref().map(|(_, s)| s.port);
+    let incoming = subscription(
+        text,
+        allow_http.unwrap_or(false),
+        download.unwrap_or_default(),
+        port,
+    )
+    .await?;
     let _g = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
     let mut list = profiles()?;
-    merge(&mut list,incoming,state.vpn.active())
+    merge(&mut list, incoming, state.vpn.active())
 }
 #[tauri::command]
 pub async fn vpn_remove(state: State<'_, AppState>, id: usize) -> Result<(), String> {
-    let _edit=state.vpn.editing.lock().await;
+    let _edit = state.vpn.editing.lock().await;
     let _g = state.start_gate.write().await;
     if state.vpn.active() {
         return Err("Сначала отключите VPN".into());
@@ -274,13 +316,14 @@ pub async fn vpn_remove(state: State<'_, AppState>, id: usize) -> Result<(), Str
     list.remove(id);
     save(&list)
 }
-mod network;
 mod checks;
+pub(crate) mod network;
 pub use checks::*;
 #[tauri::command]
 pub async fn vpn_stop(state: State<'_, AppState>) -> Result<(), String> {
     let rev = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
+    *state.vpn.error.lock() = None;
     if let Some(p) = state.vpn.stop().await {
         p.resume(&state, *rev).await?
     }
@@ -316,68 +359,113 @@ pub async fn vpn_connect(
     }
     let mut ss = Session::new()?;
     let external = network.as_ref().is_some_and(network::Network::external);
-    if let Some(net) = &network { net.validate(tun)?; }
+    if let Some(net) = &network {
+        net.validate(tun)?;
+    }
     let endpoint = if external {
-        if !domains.is_empty() || !processes.is_empty() || apps.as_ref().is_some_and(|a| !a.blocked.is_empty() || a.mode != "system") {
+        if !domains.is_empty()
+            || !processes.is_empty()
+            || apps
+                .as_ref()
+                .is_some_and(|a| !a.blocked.is_empty() || a.mode != "system")
+        {
             return Err("Для правил приложений и доменов выберите sing-box".into());
         }
-        Some(p.address()?.0.parse::<std::net::Ipv4Addr>().map_err(|_|"Для этого TUN нужен IPv4 сервера. Для домена выберите sing-box")?)
-    } else {None};
+        Some(
+            p.address()?
+                .0
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| "Для этого TUN нужен IPv4 сервера. Для домена выберите sing-box")?,
+        )
+    } else {
+        None
+    };
     let port = available(network.as_ref().map_or(2080, |n| n.port))?;
     let tmp = dir().join("active-masque.json");
-    let mut relay=None;
-    let mut api_handle=None;
+    let mut relay = None;
+    let mut api_handle = None;
     let result = async {
-        let (node, bypass) = if network.as_ref().is_some_and(|n|n.protect||n.reconnect){
-            let ip=if tun {Some(p.address()?.0.parse().map_err(|_|"Для защиты и переподключения TUN нужен IPv4 сервера")?)}else{None};
-            let mut r=Relay::new(p.clone(),network.as_ref().unwrap().reconnect)?;
-            r.open(&state).await?;let local=r.port;relay=Some(r);(socks(local),ip)
-        }else{let (node, bypass) = if xray::supported(&p.kind, &p.node)
-            && (!tun || p.kind != "VMESS" || p.address()?.0.parse::<std::net::Ipv4Addr>().is_ok())
-        {
-            let ip = p.address()?.0.parse().ok();
-            if tun && ip.is_none() {
-                return Err("Для MASQUE TUN нужен IPv4 адрес сервера".into());
-            }
-            let local = available(0)?;
-            if tun {
-                ss.prepare_tun(&state, &mut rev).await?
-            }
-            xray::start(&mut ss, &p.node, local).await?;
+        let (node, bypass) = if network.as_ref().is_some_and(|n| n.protect || n.reconnect) {
+            let ip = if tun {
+                Some(
+                    p.address()?
+                        .0
+                        .parse()
+                        .map_err(|_| "Для защиты и переподключения TUN нужен IPv4 сервера")?,
+                )
+            } else {
+                None
+            };
+            let mut r = Relay::new(p.clone(), network.as_ref().unwrap().reconnect)?;
+            r.open(&state).await?;
+            let local = r.port;
+            relay = Some(r);
             (socks(local), ip)
-        } else if p.kind == "MASQUE" {
-            let ip = p.address()?.0.parse().map_err(|_| "endpoint_v4")?;
-            let local = available(0)?;
-            fs::write(&tmp, serde_json::to_vec(&p.node).unwrap()).map_err(|e| e.to_string())?;
-            if tun {
-                if core().is_none() {
-                    return Err("Нет sing-box-lx".into());
-                }
-                ss.prepare_tun(&state, &mut rev).await?;
-            }
-            ss.usque(&tmp, local, false).await?;
-            // usque has consumed the config once the SOCKS listener is up.
-            fs::remove_file(&tmp).map_err(|e| e.to_string())?;
-            (socks(local), Some(ip))
         } else {
-            (p.node.clone(), None)
+            let (node, bypass) = if xray::supported(&p.kind, &p.node)
+                && (!tun
+                    || p.kind != "VMESS"
+                    || p.address()?.0.parse::<std::net::Ipv4Addr>().is_ok())
+            {
+                let ip = p.address()?.0.parse().ok();
+                if tun && ip.is_none() {
+                    return Err("Для MASQUE TUN нужен IPv4 адрес сервера".into());
+                }
+                let local = available(0)?;
+                if tun {
+                    ss.prepare_tun(&state, &mut rev).await?
+                }
+                xray::start(&mut ss, &p.node, local).await?;
+                (socks(local), ip)
+            } else if p.kind == "MASQUE" {
+                let ip = p.address()?.0.parse().map_err(|_| "endpoint_v4")?;
+                let local = available(0)?;
+                fs::write(&tmp, serde_json::to_vec(&p.node).unwrap()).map_err(|e| e.to_string())?;
+                if tun {
+                    if core().is_none() {
+                        return Err("Нет sing-box-lx".into());
+                    }
+                    ss.prepare_tun(&state, &mut rev).await?;
+                }
+                ss.usque(&tmp, local, false).await?;
+                // usque has consumed the config once the SOCKS listener is up.
+                fs::remove_file(&tmp).map_err(|e| e.to_string())?;
+                (socks(local), Some(ip))
+            } else {
+                (p.node.clone(), None)
+            };
+            (node, bypass)
         };
-        (node,bypass)};
-        let mut cfg = config(node, tun && !external, port, bypass, domains.clone(), processes.clone());
-        if let Some(net) = &network { net.configure(&mut cfg); }
-        if let Some(apps) = apps { apps.apply(&mut cfg)?; }
-        cfg["route"]["find_process"]=json!(true);
-        api_handle=Some(manager::api(&mut cfg)?);
-        ss.sing(&state, &mut rev, cfg, tun, port).await?;
-        if let (Some(net),Some(ip))=(&network,endpoint){
-            net.start(&mut ss,ip).await?;
-            if blocked(&state).await {return Err("TUN остановлен из-за Exit Node".into())}
+        let mut cfg = config(
+            node,
+            tun && !external,
+            port,
+            bypass,
+            domains.clone(),
+            processes.clone(),
+        );
+        if let Some(net) = &network {
+            net.configure(&mut cfg);
         }
-        Ok::<(),String>(())
+        if let Some(apps) = apps {
+            apps.apply(&mut cfg)?;
+        }
+        cfg["route"]["find_process"] = json!(true);
+        api_handle = Some(manager::api(&mut cfg)?);
+        ss.sing(&state, &mut rev, cfg, tun, port).await?;
+        if let (Some(net), Some(ip)) = (&network, endpoint) {
+            net.start(&mut ss, ip).await?;
+            if blocked(&state).await {
+                return Err("TUN остановлен из-за Exit Node".into());
+            }
+        }
+        Ok::<(), String>(())
     }
     .await;
     if let Err(e) = result {
-        if let Some(mut r)=relay{r.close().await;}
+        if let Some(mut r) = relay {
+            r.close().await;
+        }
         let pause = ss.stop().await;
         let _ = fs::remove_file(tmp);
         if let Some(p) = pause {
@@ -387,8 +475,8 @@ pub async fn vpn_connect(
     }
     *state.vpn.error.lock() = None;
     *state.vpn.bypass.lock() = (domains, processes);
-    *state.vpn.api.lock()=api_handle;
-    *state.vpn.relay.lock()=relay;
+    *state.vpn.api.lock() = api_handle;
+    *state.vpn.relay.lock() = relay;
     *state.vpn.session.lock() = Some((id, ss));
     Ok(())
 }
@@ -477,7 +565,13 @@ mod tests {
                 }
                 check(&cfg, &p.kind);
                 let mut routed = cfg;
-                AppRules { mode: "only".into(), selected: vec![r"C:\Apps\One.exe".into()], blocked: vec![r"C:\Apps\Two.exe".into()] }.apply(&mut routed).unwrap();
+                AppRules {
+                    mode: "only".into(),
+                    selected: vec![r"C:\Apps\One.exe".into()],
+                    blocked: vec![r"C:\Apps\Two.exe".into()],
+                }
+                .apply(&mut routed)
+                .unwrap();
                 check(&routed, &p.kind);
             }
         }
@@ -509,11 +603,16 @@ mod link_tests {
     use super::*;
     #[tokio::test]
     async fn http_needs_confirmation() {
-        assert!(subscription("http://example.invalid/".into(), false, Download::default(),None)
-            .await
-            .err()
-            .unwrap()
-            .contains("HTTP"));
+        assert!(subscription(
+            "http://example.invalid/".into(),
+            false,
+            Download::default(),
+            None
+        )
+        .await
+        .err()
+        .unwrap()
+        .contains("HTTP"));
     }
 
     #[tokio::test]
@@ -524,9 +623,14 @@ mod link_tests {
         let Some(path) = std::env::var_os("ZAPRET_SUBSCRIPTION_TEST_FILE") else {
             return;
         };
-        let data = subscription(fs::read_to_string(path).unwrap(), true, Download::default(),None)
-            .await
-            .unwrap();
+        let data = subscription(
+            fs::read_to_string(path).unwrap(),
+            true,
+            Download::default(),
+            None,
+        )
+        .await
+        .unwrap();
         eprintln!("Imported {} entries", data.len());
         let data = decode_profiles(&encode_profiles(&data).unwrap()).unwrap();
         for p in data {

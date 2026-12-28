@@ -221,6 +221,7 @@ impl Session {
         let exe = core().ok_or("Нет sing-box-lx в bin/sing-box")?;
         // Never write a generated runtime config (including credentials) to disk.
         use tokio::io::AsyncWriteExt;
+        let local_tun=tun && config["inbounds"][1]["type"]=="tun";
         let bytes = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
         for action in ["check", "run"] {
             if tun && action == "run" {
@@ -251,6 +252,7 @@ impl Session {
             } else {
                 wait_ready(&mut child, port).await?;
                 self.children.push(child);
+                if local_tun {crate::vpn::network::wait_interface("Zapret2Tunnel").await?;}
                 if tun && blocked(s).await {
                     return Err("TUN остановлен из-за Exit Node".into());
                 }

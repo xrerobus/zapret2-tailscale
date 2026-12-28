@@ -277,6 +277,9 @@ pub(super) struct Relay {
     pub retry: bool,
     pub last: Instant,
     worker: Option<Session>,
+    health: Option<tokio::task::JoinHandle<bool>>,
+    checked: Instant,
+    failures: u8,
 }
 impl Relay {
     pub fn new(p: Profile, retry: bool) -> Result<Self, String> {
@@ -286,12 +289,56 @@ impl Relay {
             last: Instant::now(),
             port: available(0)?,
             worker: None,
+            health: None,
+            checked: Instant::now(),
+            failures: 0,
         })
     }
-    pub fn failed(&mut self) -> bool {
-        self.worker.as_mut().is_none_or(Session::dead)
+    pub async fn failed(&mut self) -> bool {
+        if self.worker.as_mut().is_none_or(Session::dead) {
+            return true;
+        }
+        if self.retry {
+            if self.health.as_ref().is_some_and(|h| h.is_finished()) {
+                let ok = self.health.take().unwrap().await.unwrap_or(false);
+                self.failures = if ok {
+                    0
+                } else {
+                    self.failures.saturating_add(1)
+                };
+            }
+            if self.health.is_none() && self.checked.elapsed() >= Duration::from_secs(30) {
+                self.checked = Instant::now();
+                let port = self.port;
+                self.health = Some(tokio::spawn(async move {
+                    let Ok(proxy) = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
+                    else {
+                        return false;
+                    };
+                    let Ok(c) = reqwest::Client::builder()
+                        .no_proxy()
+                        .proxy(proxy)
+                        .timeout(Duration::from_secs(7))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                    else {
+                        return false;
+                    };
+                    c.get("https://www.gstatic.com/generate_204")
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().as_u16() == 204)
+                }));
+            }
+        }
+        self.failures >= 2
     }
     pub async fn close(&mut self) {
+        if let Some(h) = self.health.take() {
+            h.abort();
+        }
+        self.failures = 0;
+        self.checked = Instant::now();
         if let Some(s) = self.worker.take() {
             s.stop().await;
         }

@@ -1,7 +1,7 @@
 import { useI18n } from "../../i18n";
 
 export const networkDefaults = {
-  engine:"proxy", port:2080, mtu:1500, stack:"mixed", localDns:false,
+  engine:"proxy", protect:false, reconnect:false, port:2080, mtu:1500, stack:"mixed", localDns:false,
   dns:"1.1.1.1", ipv6:true, strict:true, lan:false, sniff:true,
   domains:"", processes:"", exclusions:"", http:true, sort:"original", agent:"", timeout:15, proxy:false
 };
@@ -14,7 +14,7 @@ type Props = {net:Network; update:(patch:Partial<Network>)=>void; locked:boolean
 export function Connection({net,update,locked}:Props){
   const {language}=useI18n();
   const proxy={ru:"Прокси",uk:"Проксі",en:"Proxy"}[language];
-  return <select className="t-input" aria-label="VPN" disabled={locked} value={net.engine} onChange={e=>update({engine:e.target.value})}>
+  return <select className="t-input" aria-label="VPN" disabled={locked} value={net.engine} onChange={e=>update({engine:e.target.value,protect:e.target.value==="sing"&&net.protect})}>
     <option value="proxy">{proxy} · {net.http?"SOCKS5 / HTTP":"SOCKS5"}</option>
     <optgroup label="TUN">
       <option value="xray">Xray TUN</option>
@@ -29,13 +29,15 @@ export function NetworkFields({net,update,locked}:Props){
   const t=(ru:string,uk:string,en:string)=>({ru,uk,en})[language];
   const sing=net.engine==="sing";
   const proxy=net.engine==="proxy";
-  const toggle=(key:"http"|"lan"|"localDns"|"ipv6"|"strict"|"sniff",label:string)=>
-    <label><input type="checkbox" checked={net[key]} onChange={e=>update({[key]:e.target.checked})}/>{label}</label>;
+  const toggle=(key:"reconnect"|"http"|"lan"|"localDns"|"ipv6"|"strict"|"sniff",label:string)=>
+    <label><input type="checkbox" disabled={net.protect&&["ipv6","strict","localDns"].includes(key)} checked={net[key]} onChange={e=>update({[key]:e.target.checked})}/>{label}</label>;
   return <div className="vpn-options">
     <fieldset disabled={locked}>
       <strong>{t("Подключение","Підключення","Connection")}</strong>
       <Connection net={net} update={update} locked={locked}/>
       <label>127.0.0.1 · SOCKS5<input className="t-input" type="number" min={1} max={65535} value={net.port||""} onChange={e=>update({port:+e.target.value})}/></label>
+      {toggle("reconnect",t("Автопереподключение · проверка через gstatic.com каждые 30 с (IPv4 для TUN)","Перезапуск транспорту при збої (IPv4 для TUN)","Restart failed transport (IPv4 for TUN)"))}
+      {sing&&<><label><input type="checkbox" checked={net.protect} onChange={e=>update(e.target.checked?{protect:true,strict:true,ipv6:true,localDns:false}:{protect:false})}/>Kill Switch · sing-box</label><small>{t("При сбое транспорта трафик VPN остаётся в TUN. Требуется IPv4 сервера. Не защищает при закрытии приложения или падении самого TUN.","Під час збою транспорту трафік залишається в TUN. Потрібна IPv4 сервера. Не діє після закриття програми або збою TUN.","Keeps VPN traffic in TUN if the transport dies. Requires server IPv4. Ends when the app or TUN exits.")}</small></>}
       {toggle("http",t("Принимать также HTTP-прокси","Також приймати HTTP-проксі","Enable HTTP proxy on this port"))}
       {(proxy||sing||net.exclusions)&&<label>{t("Напрямую","Напряму","Bypass")} · IP / CIDR<input className="t-input" placeholder="192.168.0.0/16" value={net.exclusions} onChange={e=>update({exclusions:e.target.value})}/></label>}
       {(proxy||sing)&&toggle("lan",t("Локальная сеть напрямую","Локальна мережа напряму","Bypass local networks"))}
