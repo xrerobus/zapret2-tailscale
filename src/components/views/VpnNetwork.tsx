@@ -30,16 +30,16 @@ export function NetworkFields({net,update,locked}:Props){
   const sing=net.engine==="sing";
   const proxy=net.engine==="proxy";
   const toggle=(key:"reconnect"|"http"|"lan"|"localDns"|"ipv6"|"strict"|"sniff",label:string)=>
-    <label><input type="checkbox" disabled={net.protect&&["ipv6","strict","localDns"].includes(key)} checked={net[key]} onChange={e=>update({[key]:e.target.checked})}/>{label}</label>;
+    <label><input type="checkbox" disabled={net.protect&&["ipv6","strict","localDns","lan"].includes(key)} checked={net[key]} onChange={e=>update({[key]:e.target.checked})}/>{label}</label>;
   return <div className="vpn-options">
     <fieldset disabled={locked}>
       <strong>{t("Подключение","Підключення","Connection")}</strong>
       <Connection net={net} update={update} locked={locked}/>
       <label>127.0.0.1 · SOCKS5<input className="t-input" type="number" min={1} max={65535} value={net.port||""} onChange={e=>update({port:+e.target.value})}/></label>
       {toggle("reconnect",t("Автопереподключение · проверка через gstatic.com каждые 30 с (IPv4 для TUN)","Перезапуск транспорту при збої (IPv4 для TUN)","Restart failed transport (IPv4 for TUN)"))}
-      {sing&&<><label><input type="checkbox" checked={net.protect} onChange={e=>update(e.target.checked?{protect:true,strict:true,ipv6:true,localDns:false}:{protect:false})}/>Kill Switch · sing-box</label><small>{t("При сбое транспорта трафик VPN остаётся в TUN. Требуется IPv4 сервера. Не защищает при закрытии приложения или падении самого TUN.","Під час збою транспорту трафік залишається в TUN. Потрібна IPv4 сервера. Не діє після закриття програми або збою TUN.","Keeps VPN traffic in TUN if the transport dies. Requires server IPv4. Ends when the app or TUN exits.")}</small></>}
+      {sing&&<><label><input type="checkbox" disabled={!net.protect && (net.lan || !!net.exclusions.trim() || !!net.domains.trim() || !!net.processes.trim())} checked={net.protect} onChange={e=>update(e.target.checked?{protect:true,strict:true,ipv6:true,localDns:false}:{protect:false})}/>Kill Switch · sing-box</label><small>{t("Блокирует прямые подключения при сбое TUN до отключения VPN или выхода из приложения. Нужен IPv4 сервера. Уберите прямые маршруты и отключите доступ к локальной сети.","Блокує прямі з’єднання після збою TUN до вимкнення VPN або виходу з програми. Потрібна IPv4 сервера. Вимкніть прямі маршрути та доступ до локальної мережі.","Blocks direct connections on TUN failure until VPN disconnect or app exit. Requires a server IPv4 and no bypass rules or LAN access.")}</small></>}
       {toggle("http",t("Принимать также HTTP-прокси","Також приймати HTTP-проксі","Enable HTTP proxy on this port"))}
-      {(proxy||sing||net.exclusions)&&<label>{t("Напрямую","Напряму","Bypass")} · IP / CIDR<input className="t-input" placeholder="192.168.0.0/16" value={net.exclusions} onChange={e=>update({exclusions:e.target.value})}/></label>}
+      {(proxy||sing||net.exclusions)&&<label>{t("Напрямую","Напряму","Bypass")} · IP / CIDR<input className="t-input" placeholder="192.168.0.0/16" disabled={net.protect} value={net.exclusions} onChange={e=>update({exclusions:e.target.value})}/></label>}
       {(proxy||sing)&&toggle("lan",t("Локальная сеть напрямую","Локальна мережа напряму","Bypass local networks"))}
       {toggle("sniff",t("Распознавать протокол и домен","Розпізнавати протокол і домен","Sniff protocol and domain"))}
       {!proxy&&<>

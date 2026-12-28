@@ -136,7 +136,13 @@ impl Vpn {
     }
     pub async fn monitor(&self, state: &AppState, rev: u32) {
         let died = self.session.lock().as_mut().is_some_and(|(_, s)| s.dead());
-        let conflict = self.tun() && blocked(state).await;
+        // An unavailable supervisor must not silently release a protected session.
+        let protected = self.session.lock().as_ref().is_some_and(|(_, s)| s.protected);
+        let conflict = if protected {
+            snapshot(state).await.is_ok_and(|s| s.exit_guard.exit_node_active)
+        } else {
+            self.tun() && blocked(state).await
+        };
         if !died && !conflict {
             let relay = self.relay.lock().take();
             if let Some(mut r) = relay {
@@ -153,7 +159,7 @@ impl Vpn {
                 *self.relay.lock() = Some(r);
             }
         }
-        if died && !conflict && self.session.lock().as_ref().is_some_and(|(_, s)| s.protected) {
+        if died && !conflict && protected {
             let relay = self.relay.lock().take();
             if let Some(mut r) = relay {
                 r.close().await;

@@ -145,6 +145,9 @@ use serde_json::{json, Value};
 pub fn core() -> Option<PathBuf> {
     binary("sing-box/sing-box-1.14.11-lx.61-windows-amd64/sing-box.exe")
 }
+#[link(name = "vpn_guard", kind = "static")]
+#[link(name = "fwpuclnt")]
+#[link(name = "iphlpapi")]
 extern "C" {
     fn vpn_guard_open(handle: *mut usize, endpoint: u32) -> u32;
     fn vpn_guard_close(handle: usize);
