@@ -1,9 +1,9 @@
-name: Installer 174 validation
+name: Installer 173 reissue validation
 on:
   push:
-    branches: [qa/installer-174]
+    branches: [qa/installer-173-reissue]
 permissions:
-  contents: write
+  contents: read
 jobs:
   verify:
     runs-on: windows-latest
@@ -16,9 +16,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v1.7.4 --pattern '*-setup.exe'
+          gh release download v1.7.3 --pattern 'zapret2-v1.7.3-rebuild-candidate.exe'
           if ($LASTEXITCODE) {throw 'download failed'}
-          if ((Get-FileHash ./zapret2-v1.7.4-windows-x64-setup.exe).Hash -ne '45135787295B3659BEA6162B84BB60B1671F36F5BB429213A371C17DE537173C') {throw 'SHA256'}
+          if ((Get-FileHash ./zapret2-v1.7.3-rebuild-candidate.exe).Hash -ne '191F9D24BF0D0B73D001C081419448003238E3F76F3C2671680FA1D3AEEA3FDC') {throw 'SHA256'}
       - name: Verify setup and removal
-        run: ./scripts/test_installer.ps1 -SetupPath ./zapret2-v1.7.4-windows-x64-setup.exe
+        run: ./scripts/test_installer.ps1 -SetupPath ./zapret2-v1.7.3-rebuild-candidate.exe
+
 

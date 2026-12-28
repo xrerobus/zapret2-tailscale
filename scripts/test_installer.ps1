@@ -27,6 +27,7 @@ Run-Setup $setup ($installArgs + ('/LOG="' + (Join-Path $testRoot 'install.log')
 foreach ($file in @('zapret2.exe', 'zapret2-svc.exe', 'zapret2-logon.exe', 'bin\winws2.exe', 'bin\usque\usque.exe','bin\xray-masque\xray.exe','bin\xray-masque\wintun.dll','bin\tun2proxy\tun2proxy-bin.exe','bin\tun2proxy\wintun.dll', 'bin\sing-box\sing-box-1.14.11-lx.61-windows-amd64\sing-box.exe', 'bin\WinDivert64.sys', 'strategies\zapret-lib.lua', 'installed.txt', 'unins000.exe', 'unins000.dat')) {
     Require-File $file
 }
+if ((Get-Item (Join-Path $appDir 'zapret2.exe')).VersionInfo.ProductVersion -ne '1.7.3'){throw 'Incorrect version'}
 # Exercise the GUI-subsystem binary with redirected handles and no TUN adapter.
 $psi=[Diagnostics.ProcessStartInfo]::new((Join-Path $appDir 'zapret2.exe'),'--vpn-guard')
 $psi.UseShellExecute=$false
