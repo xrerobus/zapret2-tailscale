@@ -559,3 +559,5 @@ mod link_tests {
         }
     }
 }
+#[cfg(test)]
+mod vm173;
