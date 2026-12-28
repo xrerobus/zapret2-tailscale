@@ -57,8 +57,19 @@ async fn edge_doh() -> Option<bool> {
     let edge =
         std::path::Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
     let profile = tempfile::tempdir().ok()?;
+    // Drive the same CORS-enabled DNS request before and after the crash.
+    // The local page replaces its script with a result even on network failure.
+    let page = profile.path().join("probe.html");
+    fs::write(&page, r#"<body><script>
+    const req = new XMLHttpRequest();
+    try {
+      req.open('GET','https://dns.google/resolve?name=example.com&type=A',false);
+      req.send();
+      document.body.textContent=JSON.parse(req.responseText).Answer.length?'DNS_OK':'DNS_INVALID';
+    } catch(e) { document.body.textContent=e.name; }
+    </script></body>"#).ok()?;
     let out = tokio::time::timeout(
-        Duration::from_secs(18),
+        Duration::from_secs(40),
         command(edge)
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .args([
@@ -67,8 +78,9 @@ async fn edge_doh() -> Option<bool> {
                 "--disable-background-networking",
                 "--disable-gpu",
                 "--dump-dom",
-                "https://dns.google/resolve?name=example.com&type=A",
+                "--host-resolver-rules=MAP dns.google 8.8.8.8",
             ])
+            .arg(reqwest::Url::from_file_path(&page).ok()?.as_str())
             .stdout(std::process::Stdio::piped())
             .output(),
     )
@@ -76,9 +88,9 @@ async fn edge_doh() -> Option<bool> {
     .ok()?
     .ok()?;
     let dom = String::from_utf8_lossy(&out.stdout);
-    if dom.contains("Answer") && dom.contains("example.com") {
+    if dom.contains("<body>DNS_OK</body>") {
         Some(true)
-    } else if dom.contains("ERR_") {
+    } else if dom.contains("<body>NetworkError</body>") {
         Some(false)
     } else {
         None
@@ -222,7 +234,7 @@ async fn isolated_vm() {
             if engine == "sing" && ready {
                 let doh = edge_doh().await;
                 eprintln!("QA browser DoH after TUN crash={doh:?}");
-                if doh == Some(true) {
+                if edge != Some(true) || doh != Some(false) {
                     failed += 1;
                 }
             }
