@@ -59,7 +59,7 @@ export function NetworkFields({net,update,locked}:Props){
     </fieldset>
     <details><summary>{t("Подписки и профили","Підписки та профілі","Subscriptions and profiles")}</summary>
       <fieldset>
-        <label>User-Agent<input className="t-input" placeholder="zapret2-gui/1.7.4" value={net.agent} onChange={e=>update({agent:e.target.value})}/></label>
+        <label>User-Agent<input className="t-input" placeholder="zapret2-gui/1.7.3" value={net.agent} onChange={e=>update({agent:e.target.value})}/></label>
         <label>{t("Таймаут загрузки, с","Час очікування, с","Download timeout, s")}<input type="number" className="t-input" min={1} max={120} value={net.timeout} onChange={e=>update({timeout:Math.max(1,Math.min(120,Math.trunc(+e.target.value)))})}/></label>
         <label><input type="checkbox" checked={net.proxy} onChange={e=>update({proxy:e.target.checked})}/>{t("Загружать через активный VPN","Завантажувати через активний VPN","Download through active VPN")}</label>
         <label>{t("Порядок","Порядок","Order")}<select className="t-input" value={net.sort} onChange={e=>update({sort:e.target.value})}>
