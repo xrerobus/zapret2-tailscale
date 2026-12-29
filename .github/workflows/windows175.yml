@@ -1,0 +1,78 @@
+name: Windows 175 verification
+on:
+  push:
+    branches: [qa/windows-175]
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tests, installer]
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.suite }}
+          cache-on-failure: true
+      - run: npm ci
+      - run: npm run build
+      - name: UI and strategy checks
+        if: matrix.suite == 'tests'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm run lint
+          npm run test:autotune
+          npm run test:network
+          node scripts/check-usage.mjs
+          node scripts/check-seasons.mjs
+          node scripts/check-lua.mjs
+      - name: Prepare Windows runtime
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/setup_binaries.ps1
+          if ($LASTEXITCODE) { exit 1 }
+          ./scripts/setup_tunnels.ps1
+      - name: Rust tests
+        if: matrix.suite == 'tests'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+      - name: Verify generated templates
+        if: matrix.suite == 'tests'
+        run: |
+          $env:ZAPRET_TEST_ENGINE = (Resolve-Path bin/winws2.exe).Path
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor duo_preserves -- --nocapture
+      - name: TUN crash, routing and DNS
+        if: matrix.suite == 'tests'
+        timeout-minutes: 8
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor -- isolated_vm --ignored --nocapture
+      - name: Build Windows binaries
+        if: matrix.suite == 'installer'
+        run: cargo build --locked --release --bins --manifest-path src-tauri/Cargo.toml
+      - name: Assemble and verify installer
+        if: matrix.suite == 'installer'
+        run: |
+          ./scripts/stage_windows.ps1 -Destination ./release-pkg
+          ./scripts/build_installer.ps1 -PackageDir ./release-pkg -OutputDir ./installer-output
+          $exe = Get-Item ./installer-output/zapret2-v1.7.5-windows-x64-setup.exe
+          (Get-FileHash $exe.FullName).Hash
+          ./scripts/test_installer.ps1 -SetupPath $exe.FullName
+      - uses: actions/upload-artifact@v4
+        if: matrix.suite == 'installer'
+        with:
+          name: verified-setup-175
+          path: installer-output/
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
