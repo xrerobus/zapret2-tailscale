@@ -34,7 +34,7 @@ export function TrafficSummary(){
     <small className="text-ink4">{({ru:'Оценка по локальным счётчикам с момента запуска приложения',uk:'Оцінка за локальними лічильниками',en:'Estimated from local counters while the app runs'})[language]}</small>
   </section>;
 }
-type VPN={active:number|null;profiles:{name:string}[];tun:boolean;error?:string};
+type VPN={active:number|null;profiles:{name:string}[];tun:boolean;protected:boolean; error?:string};
 type Warp={state:string;mode:string;last_error?:string};
 export function ConnectionCenter({status,tab,go}:{status:EngineViewStatus;tab:NavTab;go:(tab:NavTab)=>void}){
   const {language}=useI18n();
@@ -67,7 +67,7 @@ export function ConnectionCenter({status,tab,go}:{status:EngineViewStatus;tab:Na
   },[]);
   const exit=status.exit_guard?.exit_node_active;
   const preset=status.state==='running'&&!status.active_custom_args?status.active_strategy:null;
-  const blocked=vpn?.error?.includes('Kill Switch');
+  const blocked=vpn?.protected&&!!vpn.error;
   const active=vpn?.active!=null;
   const running=warp?.state==='running';
   const reason=exit?tr('Exit Node управляет маршрутами. Для запуска TUN отключите узел.','Для TUN вимкніть Exit Node.','Disconnect the Exit Node before starting TUN.'):

@@ -9,7 +9,7 @@ import "./vpn.css";
 import { Connection, NetworkFields, readNetwork } from "./VpnNetwork";
 
 type Group={proxy:boolean;name:string;key:string;updated:number;remaining?:number;expires?:number;auto:boolean};
-type Status = { domains: string[]; processes: string[]; profiles: { uid:string; kind: string; name: string; group?:Group }[]; active: number | null; port: number | null; tun: boolean; error?: string };
+type Status = { domains: string[]; processes: string[]; profiles: { uid:string; kind: string; name: string; group?:Group }[]; active: number | null; port: number | null; tun: boolean; protected:boolean; error?: string };
 function savedIds(key:string):string[]{
   try {const ids=JSON.parse(localStorage.getItem('vpn.'+key)??'[]');return Array.isArray(ids)?ids:[];}catch{return [];}
 }
@@ -128,7 +128,7 @@ export default function VpnView() {
     if(uid)saveIds('recent',[uid,...recent.filter(k=>k!==uid)].slice(0,20));
   };
   const stop=async()=>{
-    if(status?.error?.includes('Kill Switch')&&!window.confirm(tr('Снять блокировку и разрешить прямой выход?','Дозволити пряме з’єднання?','Release protection and allow direct traffic?')))return false;
+    if(status?.protected&&!!status.error&&!window.confirm(tr('Снять блокировку и разрешить прямой выход?','Дозволити пряме з’єднання?','Release protection and allow direct traffic?')))return false;
     await invoke('vpn_stop');
     return true;
   };

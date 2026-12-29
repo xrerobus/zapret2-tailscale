@@ -210,7 +210,7 @@ pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
     let lock = state.vpn.session.lock();
     let bypass = state.vpn.bypass.lock();
     Ok(
-        json!({"domains":bypass.0,"processes":bypass.1,"profiles":list,"active":lock.as_ref().map(|(id,_)|id),"port":lock.as_ref().map(|(_,s)|s.port),"tun":lock.as_ref().is_some_and(|(_,s)|s.pause.is_some()),"error":state.vpn.error.lock().clone()}),
+        json!({"domains":bypass.0,"processes":bypass.1,"profiles":list,"active":lock.as_ref().map(|(id,_)|id),"port":lock.as_ref().map(|(_,s)|s.port),"tun":lock.as_ref().is_some_and(|(_,s)|s.pause.is_some()),"protected":lock.as_ref().is_some_and(|(_,s)|s.protected),"error":state.vpn.error.lock().clone()}),
     )
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
