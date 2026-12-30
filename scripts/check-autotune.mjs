@@ -13,13 +13,13 @@ const errorCode = compile('src/utils/error.ts');
 const cycleCode = compile('src/utils/watchdog.ts');
 // Exercise the actual modal's pure screening rules, without loading React.
 const screenSource = ts.createSourceFile('AutoTuneModal.tsx', read('src/components/AutoTuneModal.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const screenFunctions = ['screenStatusRank', 'compareScreenResults', 'measured', 'isViableScreen', 'selectFinalists',
+const screenFunctions = ['finalIds', 'rankTrials', 'combineTrials', 'screenStatusRank', 'compareScreenResults', 'measured', 'isViableScreen', 'selectFinalists',
   'statusScore', 'probeGoalScore', 'confirmsGoal', 'compareGoalResults', 'duoCandidates'];
 const screenDeclarations = screenSource.statements.filter(node => ts.isFunctionDeclaration(node) && screenFunctions.includes(node.name?.text));
 assert.equal(screenDeclarations.length, screenFunctions.length);
 const screenModule = { exports: {} };
 vm.runInNewContext(ts.transpileModule(screenDeclarations.map(node => node.getText(screenSource)).join('\n')
-  + '\nObject.assign(exports, { selectFinalists, probeGoalScore, confirmsGoal, compareGoalResults, duoCandidates });', {
+  + '\nObject.assign(exports, { finalIds, rankTrials, combineTrials, selectFinalists, probeGoalScore, confirmsGoal, compareGoalResults, duoCandidates });', {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports: screenModule.exports, AUTO_TUNE_FINALIST_LIMIT: 8, AUTO_TUNE_DEFAULT_GOAL: 'all' });
 
@@ -77,7 +77,7 @@ function fixture({ outcomes = {}, installed = ['a', 'current', 'b'], onProbe, on
   });
   const api = cycle.exports;
   return {
-    api, probes, starts, snapshot,
+    api, probes, starts, snapshot, invoke,
     run: () => api.runHeadlessAutoTune({ candidates: installed, trigger, isCancelled: () => cancelled }),
   };
 }
@@ -262,4 +262,72 @@ await check('ranking ignores latency of unrelated and blocked services', () => {
   assert.equal(goals.selectFinalists([ytFast, discFast], 1, 'discord')[0].strategy_id, 'discord-fast');
 });
 
+
+
+await check('full mode covers EXP1 even with no viable screen; quick mode fills all eight slots', () => {
+  const ids = Array.from({length: 10}, (_,i) => 'preset-' + i).concat('kinlay0-exp1');
+  const screens = ids.map(id => probe(id, 'operational', 'operational'));
+  const done = new Set(ids.slice(0, 3));
+  assert.deepEqual([...goals.finalIds(ids, [], done, false, 'all')], ids.slice(3));
+  assert.deepEqual([...goals.finalIds(ids, screens, done, true, 'all')], ids.slice(3));
+});
+
+await check('two independent passes distinguish speed, spread, partial failures and missing times', () => {
+  const row = (id, ms) => probe(id, 'operational', 'operational', 'operational', [ms, ms, ms]);
+  const pair = (id, a, b) => goals.combineTrials(row(id, a), row(id, b), 'all');
+  const stable = pair('kinlay0-exp1', 60, 62);
+  const fast = pair('fast', 10, 70);
+  const partial = goals.combineTrials(row('broken', 1), {...row('broken', 1), discord_status:'blocked'}, 'all');
+  const invalid = goals.combineTrials(row('err', 2), {...row('err', 2), error:'ENGINE_CHANGED'}, 'all');
+  const unknown = pair('unknown', null, 2);
+  const rows = [invalid, unknown, partial, stable, fast];
+  assert.equal(goals.rankTrials(rows, 'all', true)[0], stable);
+  assert.equal(goals.rankTrials(rows, 'all', false)[0], fast);
+  assert.equal(fast.mean, 40);
+  assert.equal(stable.jitter, 2);
+  assert.equal(unknown.mean, undefined);
+  assert.equal(goals.confirmsGoal(partial, 'all'), false);
+  assert.equal(goals.confirmsGoal(invalid, 'all'), false);
+  const offset = goals.combineTrials(probe('flip','operational','operational','operational',[10,90,20]),
+    probe('flip','operational','operational','operational',[90,10,20]),'all');
+  assert.equal(offset.jitter, 80);
+  const yt = goals.combineTrials(row('yt', 22), {...row('yt', 24), discord_ms: 999}, 'youtube');
+  assert.equal(yt.mean, 23);
+  assert.equal(yt.jitter, 2);
+});
+// Drive the actual React hook with no DOM, real supervisor ownership helpers
+// and a simulated engine. Do not select or restart any host network process.
+await check('manual full search repeats EXP1 beyond the first eight and restores the original preset', async () => {
+  const ui = { exports: {} };
+  const react = {
+    createElement() {}, useMemo: fn => fn(), useEffect() {}, useRef: current => ({current}),
+    useCallback: fn => fn, useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+  };
+  const installed = [];
+  const model = fixture({installed});
+  const mod = ts.transpileModule(read('src/components/AutoTuneModal.tsx'), {
+    compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  vm.runInNewContext(mod, {
+    exports: ui.exports, console, setTimeout, localStorage: {getItem: () => 'off'},
+    require(name) {
+      if (name === 'react') return {default:react, ...react};
+      if (name === '../i18n') return {useI18n: () => ({t:{diagnostics:{}}, language:'ru'})};
+      if (name === '../utils/network') return {readNetwork: async () => null, preferCandidate: ids => ids};
+      if (name === '../utils/watchdog') return model.api;
+      if (name === '@tauri-apps/api/core') return {invoke:model.invoke};
+      if (name === '../utils/error') return {formatErrorMessage:String};
+      if (name.endsWith("/classifier")) return {shouldOfferClassifier: () => false};
+      return {};
+    },
+  });
+  installed.push(...ui.exports.AUTO_TUNE_CANDIDATES);
+  const errors = [];
+  await ui.exports.useAutoTune({onError: e => { if(e) errors.push(e); }}).startAutoTune();
+  assert.deepEqual(errors, []);
+  assert(installed.indexOf('kinlay0-exp1') >= 8);
+  for (const id of installed) assert.equal(model.probes.filter(x => x === id).length, 2, id);
+  assert.equal(model.snapshot().active_strategy, 'current');
+  assert.equal(model.api.isProbeCycleRunning(), false);
+});
 console.log(`${checked} auto-tune checks passed`);

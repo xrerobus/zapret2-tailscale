@@ -245,6 +245,62 @@ function compareGoalResults(a: StrategyProbeResult, b: StrategyProbeResult, goal
   return Number(measured(b)) - Number(measured(a)) || probeGoalScore(b, goal) - probeGoalScore(a, goal) || latency(a) - latency(b);
 }
 
+
+type Trial = StrategyProbeResult & { mean?: number; jitter?: number; samples?: [number, number] };
+
+function combineTrials(first: StrategyProbeResult, second: StrategyProbeResult, goal: AutoTuneGoal): Trial {
+  if (!measured(first) || !measured(second) || first.strategy_id !== second.strategy_id)
+    return { ...second, engine_running: false };
+  const out: Trial = { ...second };
+  const fields = ['youtube', 'discord', 'voice'] as const;
+  const times = [0, 0];
+  let count = 0, jitter = 0, missing = false;
+  for (const service of fields) {
+    const status = `${service}_status` as const;
+    const ms = `${service}_ms` as const;
+    if (statusScore(first[status]) < statusScore(second[status])) out[status] = first[status];
+    const a = first[ms], b = second[ms];
+    const relevant = goal === 'all' || (goal === 'youtube') === (service === 'youtube');
+    if (a == null || b == null || !Number.isFinite(a) || !Number.isFinite(b)) {
+      out[ms] = null;
+      if (relevant && statusScore(out[status])) missing = true;
+      continue;
+    }
+    out[ms] = Math.round((a + b) / 2);
+    if (!relevant || !statusScore(out[status])) continue;
+    times[0] += a;
+    times[1] += b;
+    jitter = Math.max(jitter, Math.abs(a - b));
+    count++;
+  }
+  out.score = probeGoalScore(out, 'all');
+  out.average_ping_ms = null;
+  if (count && !missing) {
+    out.mean = (times[0] + times[1]) / (2 * count);
+    out.average_ping_ms = Math.round(out.mean);
+    out.samples = [Math.round(times[0] / count), Math.round(times[1] / count)];
+    out.jitter = jitter;
+  }
+  return out;
+}
+
+function rankTrials(rows: Trial[], goal: AutoTuneGoal, stable: boolean) {
+  const coverage = (r: Trial) => (goal === 'discord' ? 0 : Number(statusScore(r.youtube_status) > 0))
+    + (goal === 'youtube' ? 0 : Number(statusScore(r.discord_status) > 0) + Number(statusScore(r.voice_status) > 0));
+  return [...rows].sort((a,b) => Number(measured(b)) - Number(measured(a))
+    || coverage(b) - coverage(a) || probeGoalScore(b, goal) - probeGoalScore(a, goal)
+    || (stable ? (a.jitter ?? Infinity) - (b.jitter ?? Infinity) : 0)
+    || (a.mean ?? Infinity) - (b.mean ?? Infinity)
+    || (a.jitter ?? Infinity) - (b.jitter ?? Infinity)
+    || compareGoalResults(a, b, goal));
+}
+
+function finalIds(ids: string[], screens: StrategyScreenResult[], confirmed: Set<string>, quick: boolean, goal: AutoTuneGoal) {
+  if (!quick) return ids.filter(id => !confirmed.has(id));
+  return selectFinalists(screens.filter(r => !confirmed.has(r.strategy_id)), AUTO_TUNE_FINALIST_LIMIT, goal)
+    .map(r => r.strategy_id);
+}
+
 export interface UseAutoTuneOptions {
   goal?: AutoTuneGoal;
   onSelectAndStartStrategy?: (strategyId: string) => void;
@@ -303,8 +359,8 @@ export function useAutoTune({
   // Fast mode confirms early candidates before scanning the whole pool.
   // The ref mirrors the checkbox so the running loop reads the
   // live value — state captured at loop start would be stale.
-  const [fastMode, setFastMode] = useState(true);
-  const fastModeRef = useRef(true);
+  const [fastMode, setFastMode] = useState(false);
+  const fastModeRef = useRef(false);
   const handleFastModeChange = useCallback((checked: boolean) => {
     setFastMode(checked);
     fastModeRef.current = checked;
@@ -432,7 +488,7 @@ export function useAutoTune({
     // same failure on the finalists.
     let aborted = false;
     let earlyWinner = false;
-    const confirmCandidate = async (id: string, reuseRunning: boolean): Promise<boolean> => {
+    const probeOnce = async (id: string, reuseRunning: boolean): Promise<boolean> => {
       confirmed.add(id);
       try {
         const res = await invoke<StrategyProbeResult>("probe_strategy", {
@@ -468,6 +524,19 @@ export function useAutoTune({
         return false;
       }
     };
+    // Two separate starts, so warm connections cannot decide the winner.
+    const confirmCandidate = async (id: string, reuseRunning: boolean) => {
+      await probeOnce(id, reuseRunning);
+      const first = results[results.length - 1];
+      if (aborted || !measured(first) || !probeGoalScore(first, goal)) return false;
+      if (!await canContinue()) { aborted = true; return false; }
+      setAutoTuneProgress(prev => prev && { ...prev, id: first.strategy_name + ' · 2/2' });
+      await probeOnce(id, false);
+      const second = results.pop()!;
+      const combined = combineTrials(first, second, goal);
+      results[results.length - 1] = combined;
+      return !aborted && confirmsGoal(combined, goal);
+    };
     try {
       if (runningPreset(initial) && initial.active_strategy && await canContinue()) {
         const id=initial.active_strategy;
@@ -478,9 +547,8 @@ export function useAutoTune({
         earlyWinner=perfect&&fastModeRef.current;
         candidates=candidates.filter(key=>key!==id);
       }
-      // Screen both services. Quick mode may confirm an early candidate
-      // immediately; otherwise, rank the complete pool for phase 2.
-      for (let i = 0; !aborted && !earlyWinner && i < candidates.length; i++) {
+      // Only quick mode uses lightweight screening.
+      for (let i = 0; !aborted && !earlyWinner && fastModeRef.current && i < candidates.length; i++) {
         if (!await canContinue()) {
           aborted = true;
           break;
@@ -545,18 +613,15 @@ export function useAutoTune({
           });
         }
       }
-      // Phase 2: full probes on the top-8 screened finalists, in ranked
-      // order. Skipped on cancel, on abort, and when no candidate
-      // survived the screen — in the last case the classifier hint below
-      // reads the screened evidence instead of full results.
+      // Full mode bypasses lightweight screening entirely.
       const finalists = aborted || autoTuneCancelRef.current || earlyWinner ? []
-        : selectFinalists(screened, AUTO_TUNE_FINALIST_LIMIT, goal).filter(result => !confirmed.has(result.strategy_id));
+        : finalIds(candidates, screened, confirmed, fastModeRef.current, goal);
       for (let i = 0; i < finalists.length; i++) {
         if (!await canContinue()) {
           aborted = true;
           break;
         }
-        const id = finalists[i].strategy_id;
+        const id = finalists[i];
         setAutoTuneProgress({ phase: "final", index: i + 1, total: finalists.length, id });
         probedAny = true;
         const perfect = await confirmCandidate(id, false);
@@ -618,11 +683,11 @@ export function useAutoTune({
     setIsAutoTuneModalOpen(false);
   }, []);
 
-  const sortedProbeResults = React.useMemo(() => (probeResults ?? [])
-    .filter(r => !r.strategy_id.startsWith('duo:') || confirmsGoal(r,'all'))
-    .sort((a, b) => compareGoalResults(a, b, runGoal)), [probeResults, runGoal]);
+  const sortedProbeResults = React.useMemo(() => rankTrials((probeResults ?? [])
+    .filter(r => !r.strategy_id.startsWith('duo:') || confirmsGoal(r,'all')), runGoal, true), [probeResults, runGoal]);
+  const fastest = rankTrials(sortedProbeResults, runGoal, false).find(r => measured(r) && r.samples && probeGoalScore(r,runGoal) > 0);
   const duoAttempts = probeResults?.filter(r => r.strategy_id.startsWith('duo:')) ?? [];
-  const autoTuneWinner = sortedProbeResults.find(r => measured(r) && probeGoalScore(r, runGoal) > 0) ?? null;
+  const autoTuneWinner = sortedProbeResults.find(r => measured(r) && r.samples && probeGoalScore(r, runGoal) > 0) ?? null;
   const evidence = sortedProbeResults.length ? sortedProbeResults : screenResults;
   const offerClassifier = shouldOfferClassifier(evidence, autoTuneWinner);
   const rerun = () => {
@@ -721,6 +786,19 @@ export function useAutoTune({
                   <span className="text-xs text-ink4">{t.diagnostics.autoTuneFastMode}</span>
                 </label>
 
+                {autoTuneWinner && <div className="grid gap-2 my-3 text-xs">
+                  {([['stable', autoTuneWinner], ['fast', fastest]] as const).map(([kind, row]) => row && (
+                    <button key={kind} disabled={!onSelectAndStartStrategy}
+                      onClick={() => { onSelectAndStartStrategy?.(row.strategy_id); setIsAutoTuneModalOpen(false); }}
+                      className="rounded-panel border border-line bg-cardin p-3 text-left hover:border-accent">
+                      <strong className="text-accent">{kind === 'stable'
+                        ? ({ru:'Самая стабильная',uk:'Найстабільніша',en:'Most stable'})[language]
+                        : ({ru:'Самая быстрая',uk:'Найшвидша',en:'Fastest'})[language]}</strong>
+                      <span className="ml-2 text-ink">{row.strategy_name}</span>
+                      {row.samples && <div className="mt-1 text-ink2 font-mono">{row.samples.join(' / ')} ms · Ø {row.average_ping_ms} ms · Δ max {row.jitter} ms</div>}
+                    </button>
+                  ))}
+                </div>}
                 {autoTuneWinner && onSelectAndStartStrategy && (
                   <button
                     type="button"
@@ -790,6 +868,7 @@ export function useAutoTune({
                         <div className="flex items-center justify-between mb-1.5">
                           <span className="font-semibold text-ink">
                             {res.strategy_name}
+                            {res.samples && <span className="ml-2 text-ink3">{res.samples.join(' / ')} ms</span>}
                             {isWinner && (
                               <span className="ml-2 rounded-full bg-emerald-500/20 border border-emerald-500/40 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
                                 {t.diagnostics.autoTuneWinner}

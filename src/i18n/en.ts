@@ -290,7 +290,7 @@ export const en: Translations = {
     autoTuneApply: "Activate this strategy",
     autoTuneScreening: "Quick check",
     autoTuneFinal: "Full check",
-    autoTuneFastMode: "Quick selection: stop when the selected goal's checks pass",
+    autoTuneFastMode: "Quick mode stops after two passes. Leave unchecked to test every preset. Ø is mean response time, Δ max is the largest change for one service.",
     autoTuneGoalLabel: "Find a working setup for",
     autoTuneGoalYoutube: "YouTube",
     autoTuneGoalDiscord: "Discord",

@@ -290,7 +290,7 @@ export const ru: Translations = {
     autoTuneApply: "Включить эту стратегию",
     autoTuneScreening: "Быстрая проверка",
     autoTuneFinal: "Точная проверка",
-    autoTuneFastMode: "Быстрый подбор: завершить после успешных проверок",
+    autoTuneFastMode: "Быстрый режим — до первого двойного успеха. Без галочки проверяем все пресеты. Ø — среднее время ответа, Δ max — наибольшая разница между двумя замерами одного сервиса.",
     autoTuneGoalLabel: "Подбирать для",
     autoTuneGoalYoutube: "YouTube",
     autoTuneGoalDiscord: "Discord",
