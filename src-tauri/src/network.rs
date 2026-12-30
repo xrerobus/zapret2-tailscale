@@ -570,19 +570,47 @@ fn network_key(guid: String, mut parts: Vec<String>) -> String {
 
 #[cfg(windows)]
 fn observe() -> Observation {
-    use windows::{
-        Networking::Connectivity::{NetworkCostType, NetworkInformation},
-        Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    // Keep a single MTA alive while the process uses WinRT's cached
+    // connectivity factories. Only plain Rust values cross this channel.
+    use std::sync::{mpsc, OnceLock};
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    type Request = mpsc::SyncSender<Observation>;
+    static OBSERVER: OnceLock<Option<mpsc::SyncSender<Request>>> = OnceLock::new();
+    let unavailable = || Observation {
+        identity: None,
+        kind: "unknown",
+        metered: None,
     };
-    struct Apartment(bool);
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            if self.0 {
+    let worker = OBSERVER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Request>(32);
+        std::thread::Builder::new()
+            .name("network-observer".into())
+            .spawn(move || {
+                if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                    return;
+                }
+                for reply in rx {
+                    let _ = reply.send(observe_windows());
+                }
                 unsafe { RoUninitialize() };
-            }
-        }
+            })
+            .ok()?;
+        Some(tx)
+    });
+    let Some(worker) = worker else {
+        return unavailable();
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    if worker.try_send(tx).is_err() {
+        return unavailable();
     }
-    let _apartment = Apartment(unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok());
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| unavailable())
+}
+
+#[cfg(windows)]
+fn observe_windows() -> Observation {
+    use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};
     let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else {
         return Observation {
             identity: None,
@@ -670,6 +698,12 @@ mod tests {
     #[ignore = "read-only Windows connectivity API smoke check"]
     fn windows_connectivity_api_observation() {
         let current = observe();
+        // A single call used to succeed but the next activation could crash
+        // after the first caller had uninitialized its WinRT apartment.
+        for _ in 0..3 {
+            let _ = observe();
+            std::thread::spawn(observe).join().unwrap();
+        }
         assert!(matches!(
             current.kind,
             "wifi" | "wired" | "cellular" | "unknown"

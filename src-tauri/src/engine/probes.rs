@@ -553,7 +553,6 @@ impl DiagnosticsService {
             req = req.timeout(DEEP_PROBE_DEADLINE);
         }
         let http_res = req.send().await;
-        let http_time_ms = http_start.elapsed().as_millis() as u64;
 
         match http_res {
             Ok(resp) => {
@@ -561,17 +560,19 @@ impl DiagnosticsService {
                 // The pool may have used a different address, redirect or proxy.
                 let ip_address = resp.remote_addr().map(|peer| peer.ip().to_string());
                 let is_ok = resp.status().is_success() || matches!(status_code, 301 | 302);
-                let total_rtt = http_time_ms;
 
                 // Deep phase: headers alone cannot see the ~16 KB TCP
                 // freeze, so read the body past 32 KB before calling
                 // the endpoint healthy. A short body (clean EOF below
-                // 32 KB) cannot judge the path and leaves the header
-                // verdict standing. The response is consumed here;
+                // 32 KB) cannot judge the path and must not earn a passing
+                // verdict. The response is consumed here;
                 // nothing below uses it (status was copied out first).
                 let mut body_sample = None;
                 let failure = match check {
-                    ResponseCheck::Sample(sample) if is_ok => {
+                    ResponseCheck::Sample(_) if !(200..300).contains(&status_code) => {
+                        Some("YouTube вернул ошибку вместо страницы")
+                    }
+                    ResponseCheck::Sample(sample) => {
                         body_sample = Some(
                             download_body_sample(
                                 resp,
@@ -598,6 +599,8 @@ impl DiagnosticsService {
                     }
                     _ => None,
                 };
+                // Include validated body transfer in the response time used by auto-tune.
+                let total_rtt = http_start.elapsed().as_millis() as u64;
                 let stalled = matches!(
                     body_sample.as_ref().map(|s| s.verdict),
                     Some(BodyVerdict::Stalled)
@@ -605,6 +608,10 @@ impl DiagnosticsService {
 
                 let (status, msg) = if let Some(reason) = failure {
                     (ProbeStatus::Blocked, format!("{reason} (HTTP {status_code})"))
+                } else if self.clients.is_some() && body_sample.as_ref().is_some_and(|s| s.verdict == BodyVerdict::ShortBody) {
+                    // A short response is inconclusive for selection. Keep the existing
+                    // watchdog behaviour so a small valid response cannot trigger a restart.
+                    (ProbeStatus::Degraded, "Ответ YouTube слишком короткий для проверки передачи данных".into())
                 } else if stalled {
                     let kb = body_sample
                         .as_ref()
@@ -622,12 +629,12 @@ impl DiagnosticsService {
                     (ProbeStatus::Degraded, msg)
                 } else if is_ok {
                     if total_rtt > 450 {
-                        (ProbeStatus::Degraded, format!("Работает с задержкой (RTT: {}мс, HTTP {})", total_rtt, status_code))
+                        (ProbeStatus::Degraded, format!("Медленный ответ за {} мс (HTTP {})", total_rtt, status_code))
                     } else {
-                        (ProbeStatus::Operational, format!("Отличный отклик (RTT: {}мс)", total_rtt))
+                        (ProbeStatus::Operational, format!("Ответ за {} мс", total_rtt))
                     }
                 } else {
-                    (ProbeStatus::Degraded, format!("Ответ HTTP {} (RTT: {}мс)", status_code, total_rtt))
+                    (ProbeStatus::Degraded, format!("Ответ HTTP {} за {} мс", status_code, total_rtt))
                 };
 
                 ProbeMetric {
@@ -1128,6 +1135,7 @@ mod tests {
 
     /// Behaviors for the local test HTTP server (one connection).
     enum TestBody {
+        Forbidden,
         Payload(&'static [u8]),
         NoContent,
         /// Send `n` bytes at once, then close (Content-Length: n).
@@ -1161,6 +1169,9 @@ mod tests {
                     }
                 }
                 match body {
+                    TestBody::Forbidden => {
+                        let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
                     TestBody::NoContent => {
                         let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
                     }
@@ -1312,6 +1323,7 @@ mod tests {
         let addr = spawn_test_server(TestBody::StallAfter(16 * 1024)).await;
         let metric = deep_metric_from(addr).await;
         assert_eq!(metric.status, ProbeStatus::Degraded);
+        assert!(metric.latency_ms.unwrap() >= 190, "must include the body timeout");
         assert!(metric.message.contains("виснет"), "{}", metric.message);
         assert_eq!(metric.http_status, Some(200));
     }
@@ -1361,6 +1373,25 @@ mod tests {
         let addr = spawn_test_server(TestBody::Full(4 * 1024)).await;
         let metric = deep_metric_from(addr).await;
         assert_eq!(metric.status, ProbeStatus::Operational);
+    }
+
+    #[tokio::test]
+    async fn youtube_error_page_is_not_partial_success() {
+        let addr = spawn_test_server(TestBody::Forbidden).await;
+        let metric = deep_metric_from(addr).await;
+        assert_eq!(metric.status, ProbeStatus::Blocked);
+        assert_eq!(metric.latency_ms, None);
+    }
+
+    #[tokio::test]
+    async fn strategy_does_not_win_with_a_short_youtube_response() {
+        let addr = spawn_test_server(TestBody::Full(4096)).await;
+        let diag = DiagnosticsService::new().for_strategy().unwrap();
+        let metric = diag.measure_endpoint_with(
+            &diag.client(), "test", "127.0.0.1", addr.port(), &format!("http://{addr}/"),
+            super::ResponseCheck::Sample(test_body_check()),
+        ).await;
+        assert_eq!(metric.status, ProbeStatus::Degraded);
     }
 
     fn screen(id: &str, status: ProbeStatus, ms: Option<u64>) -> StrategyScreenResult {
