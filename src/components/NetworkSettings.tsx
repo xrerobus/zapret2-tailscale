@@ -40,6 +40,9 @@ export function NetworkSettings() {
         <span className="text-ink4">{current.economy ? text.active : text.inactive}</span>
       </label>
       <p className="text-xs text-ink4">{text.economyHint}</p>
+      {current.id && <div className="text-xs text-ink3">
+        {({ru:'Код сети',uk:'Код мережі',en:'Network ID'})[language]} <code className="text-accent">{current.id.slice(0, 10)}</code>
+      </div>}
       {current.id && <div className="flex flex-wrap items-end gap-2">
         <label className="text-xs text-ink3 space-y-1 flex-1 min-w-40">{text.label}
           <input value={label} maxLength={48} placeholder={text.labelPlaceholder} onChange={event => setLabel(event.target.value)} disabled={busy} className="block w-full rounded-control border border-line bg-cardin p-2 text-ink" />
@@ -48,10 +51,16 @@ export function NetworkSettings() {
         <button type="button" className="t-btn t-btn-ghost" disabled={busy} onClick={() => void save(current.economy_mode, true)}>{text.forget}</button>
       </div>}
       <p className="text-xs text-ink3">{current.preferred_strategy || Object.keys(current.preferred_strategies ?? {}).length ? text.remembered : text.noStrategy}</p>
-      {current.preferred_strategy && <p className="text-xs text-ink3">{t.diagnostics.autoTuneGoalAll}: {current.preferred_strategy}</p>}
-      {(['youtube', 'discord'] as const).map(goal => current.preferred_strategies?.[goal] && (
-        <p key={goal} className="text-xs text-ink3">{goal === 'youtube' ? 'YouTube' : 'Discord'}: {current.preferred_strategies[goal]}</p>
-      ))}
+      {(['all', 'youtube', 'discord'] as const).map(goal => {
+        const stable = current.preferred_strategies?.[goal] ?? (goal === 'all' ? current.preferred_strategy : null);
+        const fast = current.preferred_strategies?.['fast_' + goal];
+        if (!stable) return null;
+        return <div key={goal} className="rounded-control bg-cardin px-3 py-2 text-xs text-ink2">
+          <strong>{goal === 'all' ? t.diagnostics.autoTuneGoalAll : goal === 'youtube' ? 'YouTube' : 'Discord'}</strong>
+          <div className="mt-1 break-all">{({ru:'Стабильность',uk:'Стабільність',en:'Stability'})[language]} · {stable}</div>
+          {fast && <div className="break-all">{({ru:'Скорость',uk:'Швидкість',en:'Speed'})[language]} · {fast}</div>}
+        </div>;
+      })}
       {current.verified_at != null && <p className="text-xs text-ink4">{text.verified}: <time dateTime={new Date(current.verified_at * 1000).toISOString()}>{new Date(current.verified_at * 1000).toLocaleString(language)}</time></p>}
       <p className="text-xs text-ink4">{text.privacy}</p>
     </> : <p className="text-xs text-ink4">{text.unknown}</p>}

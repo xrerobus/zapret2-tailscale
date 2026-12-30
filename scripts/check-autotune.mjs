@@ -304,7 +304,15 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
     useCallback: fn => fn, useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
   };
   const installed = [];
-  const model = fixture({installed});
+  const saved = [];
+  const outcomes = {'kinlay0-exp1':['operational','operational','operational']};
+  const model = fixture({installed, outcomes});
+  const network = {id:'lan-A', selection_token:'verified'};
+  const invoke = async (command, args) => {
+    if (command !== 'remember_network_selection') return model.invoke(command,args);
+    assert.equal(model.snapshot().active_strategy, 'current');
+    saved.push({...args});
+  };
   const mod = ts.transpileModule(read('src/components/AutoTuneModal.tsx'), {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText;
@@ -313,9 +321,9 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
     require(name) {
       if (name === 'react') return {default:react, ...react};
       if (name === '../i18n') return {useI18n: () => ({t:{diagnostics:{}}, language:'ru'})};
-      if (name === '../utils/network') return {readNetwork: async () => null, preferCandidate: ids => ids};
+      if (name === '../utils/network') return {readNetwork: async () => network, preferCandidate: ids => ids};
       if (name === '../utils/watchdog') return model.api;
-      if (name === '@tauri-apps/api/core') return {invoke:model.invoke};
+      if (name === '@tauri-apps/api/core') return {invoke};
       if (name === '../utils/error') return {formatErrorMessage:String};
       if (name.endsWith("/classifier")) return {shouldOfferClassifier: () => false};
       return {};
@@ -325,6 +333,9 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
   const errors = [];
   await ui.exports.useAutoTune({onError: e => { if(e) errors.push(e); }}).startAutoTune();
   assert.deepEqual(errors, []);
+  assert.deepEqual(saved, [{
+    networkId:'lan-A', token:'verified', goal:'all', stable:'kinlay0-exp1', fast:'kinlay0-exp1',
+  }]);
   assert(installed.indexOf('kinlay0-exp1') >= 8);
   for (const id of installed) assert.equal(model.probes.filter(x => x === id).length, 2, id);
   assert.equal(model.snapshot().active_strategy, 'current');

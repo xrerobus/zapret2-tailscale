@@ -322,6 +322,7 @@ export interface AppSettings {
 export type EconomyMode = 'auto' | 'on' | 'off';
 
 export interface NetworkContext {
+  selection_token?: string | null;
   id: string | null;
   kind: string;
   metered: boolean | null;

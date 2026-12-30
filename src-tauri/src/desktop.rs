@@ -628,6 +628,7 @@ async fn main() {
         .invoke_handler(tauri::generate_handler![
             network::get_network_context,
             network::set_network_preferences,
+            network::remember_network_selection,
             commands::get_system_status,
             commands::get_supervisor_status,
             commands::get_tailscale_status,

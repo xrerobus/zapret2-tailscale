@@ -428,6 +428,8 @@ export function useAutoTune({
     let initial: EngineSnapshot;
     let candidates: string[];
     let networkId: string | null = null;
+    let selectionToken: string | null = null;
+    let priority: string | undefined;
     try {
       let st = await liveStatus();
       for (
@@ -451,7 +453,9 @@ export function useAutoTune({
       candidates = await installedCandidates(AUTO_TUNE_CANDIDATES);
       const network = await readNetwork().catch(() => null);
       networkId = network?.id ?? null;
+      selectionToken = network?.selection_token ?? null;
       candidates = preferCandidate(candidates, network, goal);
+      priority = network?.preferred_strategies?.[goal] ?? network?.preferred_strategy ?? undefined;
     } catch (err) {
       console.error("Auto-tune pre-check error:", err);
       reportError(formatErrorMessage(err));
@@ -544,7 +548,8 @@ export function useAutoTune({
         probedAny=true;
         const perfect=await confirmCandidate(id,true);
         setBaseline(results[0]);
-        earlyWinner=perfect&&fastModeRef.current;
+        earlyWinner = perfect && fastModeRef.current
+          && (!priority || priority === id || !candidates.includes(priority));
         candidates=candidates.filter(key=>key!==id);
       }
       // Only quick mode uses lightweight screening.
@@ -660,6 +665,24 @@ export function useAutoTune({
         } catch (err) {
           aborted = true;
           if (formatErrorMessage(err) !== 'ENGINE_CHANGED') reportError(formatErrorMessage(err));
+        }
+      }
+      // Only a completed search can update the network, after restoration.
+      if (!aborted && !autoTuneCancelRef.current && networkId && selectionToken) {
+        const eligible = results.filter((r: Trial) => r.samples && confirmsGoal(r, goal));
+        if (eligible.length) {
+          const stable = rankTrials(eligible, goal, true)[0].strategy_id;
+          const fast = rankTrials(eligible, goal, false)[0].strategy_id;
+          try {
+            await invoke('remember_network_selection', {
+              networkId, token: selectionToken, goal, stable, fast,
+            });
+          } catch (error) {
+            if (/NETWORK_(CHANGED|CONFIGURATION_CHANGED)/.test(String(error))) {
+              aborted = true;
+              reportError(t.network.changed);
+            } else reportError(formatErrorMessage(error));
+          }
         }
       }
       // Interrupted runs are not evidence of blocking or a valid winner.

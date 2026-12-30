@@ -959,14 +959,7 @@ pub async fn probe_strategy(
         if *revision != expected.engine_revision || state.exit_started.load(Ordering::SeqCst) {
             return Ok(probe_error_result(&strategy_id, &strategy_name, "ENGINE_CHANGED"));
         }
-        let success = crate::network::StrategySuccess {
-            strategy: strategy_id.clone(),
-            youtube: yt.status == crate::engine::probes::ProbeStatus::Operational,
-            discord: disc.status == crate::engine::probes::ProbeStatus::Operational
-                && voice.status == crate::engine::probes::ProbeStatus::Operational,
-        };
-        let accepted = !strategy_id.starts_with("duo:") || (success.youtube && success.discord);
-        if let Err(e) = crate::network::finish(network, accepted.then_some(success)).await {
+        if let Err(e) = crate::network::finish(network, None).await {
             let mut result = probe_error_result(&strategy_id, &strategy_name, &e);
             // The check failed after we launched this process. Preserve its
             // ownership so cancellation can restore or stop our own engine.
@@ -1056,7 +1049,7 @@ pub async fn probe_strategy_screen(
 /// not installed. Shared by the full probe and the screen: probing an
 /// unknown id would silently fall back to flowseal-alt and measure the
 /// wrong strategy under this id's name.
-fn resolve_strategy_name(strategy_id: &str) -> Option<String> {
+pub(crate) fn resolve_strategy_name(strategy_id: &str) -> Option<String> {
     if let Some(name) = crate::engine::duo::title(strategy_id) {
         return Some(name);
     }

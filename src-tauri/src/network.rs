@@ -69,6 +69,7 @@ struct Store {
 #[derive(Debug, Serialize)]
 pub struct NetworkContext {
     pub id: Option<String>,
+    pub selection_token: Option<String>,
     pub kind: String,
     pub metered: Option<bool>,
     pub economy_mode: EconomyMode,
@@ -224,8 +225,10 @@ fn preferred_services(profile: &Profile, signature: &str, time: u64) -> BTreeMap
         .services
         .iter()
         .filter(|(goal, record)| {
-            matches!(goal.as_str(), "youtube" | "discord")
-                && record.signature == signature
+            matches!(
+                goal.as_str(),
+                "youtube" | "discord" | "fast_all" | "fast_youtube" | "fast_discord"
+            ) && record.signature == signature
                 && time >= record.verified_at
                 && time - record.verified_at < PROFILE_TTL
         })
@@ -265,12 +268,18 @@ pub fn context() -> Result<NetworkContext, String> {
     let profile = id
         .as_ref()
         .and_then(|id| store.profiles.iter().find(|p| &p.id == id));
+    let config = id.as_ref().and_then(|_| signature().ok());
+    let selection_token = id
+        .as_ref()
+        .zip(config.as_ref())
+        .map(|(key, sig)| selection_key(&store, key, sig));
     let preferred_strategies = profile
-        .and_then(|p| signature().ok().map(|s| preferred_services(p, &s, now())))
+        .and_then(|p| config.as_ref().map(|s| preferred_services(p, s, now())))
         .unwrap_or_default();
     let preferred_strategy = preferred_strategies.get("all").cloned();
     Ok(NetworkContext {
         id,
+        selection_token,
         kind: observed.kind.into(),
         metered: observed.metered,
         economy_mode: store.economy,
@@ -282,6 +291,78 @@ pub fn context() -> Result<NetworkContext, String> {
         preferred_strategy,
         preferred_strategies,
     })
+}
+
+fn selection_key(store: &Store, id: &str, config: &str) -> String {
+    identify(
+        &store.secret,
+        &format!("selection:{id}:{}:{config}", store.generation),
+    )
+}
+
+// Commit once after restoration, never in the per-candidate probe path.
+#[tauri::command]
+pub async fn remember_network_selection(
+    network_id: String,
+    token: String,
+    goal: String,
+    stable: String,
+    fast: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !matches!(goal.as_str(), "all" | "youtube" | "discord")
+            || [&stable, &fast]
+                .iter()
+                .any(|id| id.len() > 512 || crate::commands::resolve_strategy_name(id).is_none())
+        {
+            return Err("NETWORK_SELECTION_INVALID".into());
+        }
+        let observed = observe();
+        let _guard = STORE_LOCK.lock();
+        let location = path();
+        let mut store = load(&location)?;
+        verify_identity(&store, &observed, &network_id)?;
+        let config = signature()?;
+        if selection_key(&store, &network_id, &config) != token {
+            return Err("NETWORK_CONFIGURATION_CHANGED".into());
+        }
+        let start = Verification {
+            id: network_id,
+            signature: config,
+            generation: store.generation,
+        };
+        record_winners(&mut store, start, &goal, stable, fast, now());
+        save(&location, &store)
+    })
+    .await
+    .map_err(|_| "NETWORK_STORAGE")?
+}
+
+fn record_winners(
+    store: &mut Store,
+    start: Verification,
+    goal: &str,
+    stable: String,
+    fast: String,
+    time: u64,
+) {
+    let id = start.id.clone();
+    let signature = start.signature.clone();
+    let winner = StrategySuccess {
+        strategy: stable,
+        youtube: goal != "discord",
+        discord: goal != "youtube",
+    };
+    if record(store, start, Some(winner), time) {
+        profile_mut(store, &id).services.insert(
+            format!("fast_{goal}"),
+            ServiceVerification {
+                strategy: fast,
+                signature,
+                verified_at: time,
+            },
+        );
+    }
 }
 
 pub struct Verification {
@@ -372,7 +453,7 @@ fn record(
     }
     let profile = profile_mut(store, &start.id);
     for (goal, success) in [("youtube", strategy.youtube), ("discord", strategy.discord)] {
-        if success {
+        if success && !(strategy.youtube && strategy.discord) {
             profile.services.insert(
                 goal.into(),
                 ServiceVerification {
@@ -476,6 +557,17 @@ pub async fn set_network_preferences(
     Ok(context)
 }
 
+#[cfg(any(windows, test))]
+fn network_key(guid: String, mut parts: Vec<String>) -> String {
+    parts.sort_unstable();
+    parts.dedup();
+    if parts.is_empty() {
+        guid
+    } else {
+        format!("lan:{guid}:{}", parts.join(","))
+    }
+}
+
 #[cfg(windows)]
 fn observe() -> Observation {
     use windows::{
@@ -505,6 +597,33 @@ fn observe() -> Observation {
         .ok()
         .filter(|id| *id != windows::core::GUID::zeroed())
         .map(|id| format!("{id:?}"));
+    // Only the active adapter. Reordering or attaching other adapters must
+    // not change the key. Never persist LAN identifiers or display names.
+    let identity = identity.map(|guid| {
+        let adapter = profile
+            .NetworkAdapter()
+            .and_then(|a| a.NetworkAdapterId())
+            .ok();
+        let mut parts = Vec::new();
+        if let (Some(adapter), Ok(lans)) = (adapter, NetworkInformation::GetLanIdentifiers()) {
+            for lan in lans {
+                if lan.NetworkAdapterId().ok() != Some(adapter) {
+                    continue;
+                }
+                let Ok(data) = lan.InfrastructureId() else {
+                    continue;
+                };
+                let (Ok(kind), Ok(value)) = (data.Type(), data.Value()) else {
+                    continue;
+                };
+                let bytes: Vec<u8> = value.into_iter().collect();
+                if bytes.iter().any(|v| *v != 0) {
+                    parts.push(format!("{kind}:{}", hex::encode(bytes)));
+                }
+            }
+        }
+        network_key(guid, parts)
+    });
     let kind = if profile.IsWwanConnectionProfile().unwrap_or(false) {
         "cellular"
     } else if profile.IsWlanConnectionProfile().unwrap_or(false) {
@@ -562,6 +681,66 @@ mod tests {
             current.identity.is_some()
         );
     }
+    #[test]
+    fn same_label_distinct_lans_keep_independent_winners() {
+        let mut store = Store {
+            secret: "local".into(),
+            ..Default::default()
+        };
+        let key = |parts: &[&str]| {
+            network_key(
+                "same-guid".into(),
+                parts.iter().map(|v| v.to_string()).collect(),
+            )
+        };
+        assert_eq!(key(&[]), "same-guid");
+        assert_eq!(key(&["a", "b"]), key(&["b", "a", "b"]));
+        let a = identify(&store.secret, &key(&["router-a"]));
+        let b = identify(&store.secret, &key(&["router-b"]));
+        assert_ne!(a, b);
+        let start = |id: &String| Verification {
+            id: id.clone(),
+            signature: "v1".into(),
+            generation: 0,
+        };
+        for (id, name) in [(&a, "exp1"), (&b, "other")] {
+            profile_mut(&mut store, id).label = "Home".into();
+            record_winners(
+                &mut store,
+                start(id),
+                "all",
+                name.into(),
+                format!("fast-{name}"),
+                100,
+            );
+        }
+        record_winners(
+            &mut store,
+            start(&a),
+            "youtube",
+            "yt".into(),
+            "yt2".into(),
+            101,
+        );
+        let json = serde_json::to_string(&store).unwrap();
+        assert!(!json.contains("router-"));
+        let mut store: Store = serde_json::from_str(&json).unwrap();
+        let first = preferred_services(profile_mut(&mut store, &a), "v1", 102);
+        assert_eq!(first["all"], "exp1");
+        assert_eq!(first["fast_all"], "fast-exp1");
+        assert_eq!(first["youtube"], "yt");
+        assert_eq!(first["fast_youtube"], "yt2");
+        assert_eq!(
+            preferred_services(profile_mut(&mut store, &b), "v1", 102)["all"],
+            "other"
+        );
+        let token = selection_key(&store, &a, "v1");
+        assert_ne!(token, selection_key(&store, &b, "v1"));
+        assert_ne!(token, selection_key(&store, &a, "v2"));
+        store.generation += 1;
+        assert_ne!(token, selection_key(&store, &a, "v1"));
+    }
+
     #[test]
     fn identity_is_local_and_profiles_expire_on_configuration_changes() {
         assert_ne!(
