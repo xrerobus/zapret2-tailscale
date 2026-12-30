@@ -6,6 +6,7 @@ pub mod logger;
 pub mod managed;
 pub mod tunnel_guard;
 pub mod probes;
+pub mod final_checks;
 // The classifier's entry points live in the GUI binary (commands.rs);
 // the svc binary compiles the shared engine tree but never invokes it,
 // so without this the whole API surface reads as dead code there —

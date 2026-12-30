@@ -147,6 +147,26 @@ export function scoreStatus(status: ProbeStatus): number {
 }
 
 /** YouTube/Discord Gateway subscore (0-4), excluding the CDN. */
+export async function verifyAutomaticSwitch(
+  baseline: number,
+  superseded: () => Promise<boolean>,
+  check: () => Promise<DiagnosticsReport>,
+  wait = () => new Promise<void>(resolve => setTimeout(resolve,3000)),
+): Promise<'cancel'|'keep'|'rollback'> {
+  for(let i=0;i<2;i++){
+    await wait();
+    if(await superseded())return 'cancel';
+    const sample=await check();
+    if(await superseded())return 'cancel';
+    if(sample.youtube.status==='checking'||sample.discord.status==='checking')return 'cancel';
+    const connected=[sample.youtube,sample.discord,sample.discord_voice,sample.cloudflare,sample.telegram,sample.twitter]
+      .some(m=>m?.status==='operational'||(m?.status==='degraded' && m.http_status!=null && m.http_status<400));
+    if(!connected)return 'cancel';
+    if(ytDiscScore(sample)>baseline)return 'keep';
+  }
+  return 'rollback';
+}
+
 export function ytDiscScore(report: DiagnosticsReport): number {
   return scoreStatus(report.youtube.status) + scoreStatus(report.discord.status);
 }

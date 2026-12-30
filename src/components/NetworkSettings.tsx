@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { forgetLocal } from '../utils/tuneMemory';
 import { Network, Loader2 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { readNetwork, saveNetworkPreferences, useNetwork } from '../utils/network';
@@ -22,6 +23,7 @@ export function NetworkSettings() {
       await saveNetworkPreferences({
         mode, networkId: current.id, label: saveLabel ? label : null, forget,
       });
+      if(forget && current.id)forgetLocal(current.id);
     } catch { setError(true); }
     finally { setBusy(false); }
   }

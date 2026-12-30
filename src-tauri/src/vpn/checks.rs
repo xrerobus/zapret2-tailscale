@@ -31,7 +31,7 @@ pub(crate) async fn powershell(script: &str, host: &str) -> Result<String, Strin
     let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let out = tokio::time::timeout(
-        Duration::from_secs(if host.starts_with("Zapret2"){35}else{9}),
+        Duration::from_secs(if host.starts_with("Zapret2") { 35 } else { 9 }),
         command(&exe)
             .env("VPN_TEST_HOST", host)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -96,13 +96,67 @@ async fn via_proxy(
     }
     measure_http(port, opts, url).await
 }
+// A failed request never counts as a zero. With only two replies use the
+// slower one, so one unusually fast answer cannot mask an unstable route.
+fn ping_median(mut samples: Vec<u64>) -> Option<u64> {
+    samples.sort_unstable();
+    (samples.len() >= 2).then(|| samples[samples.len() / 2])
+}
+
+fn probe_status_ok(path: &str, status: reqwest::StatusCode) -> bool {
+    if path.trim_end_matches('/').ends_with("/generate_204") {
+        status == reqwest::StatusCode::NO_CONTENT
+    } else {
+        status.is_success()
+    }
+}
+
+async fn tcp_ping(addr: (&str, u16)) -> Result<u64, String> {
+    let host = addr.0.trim_start_matches('[').trim_end_matches(']');
+    let ips = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::lookup_host((host, addr.1)),
+    )
+    .await
+    .map_err(|_| "DNS timeout")?
+    .map_err(|_| "DNS")?;
+    let mut endpoints = Vec::new();
+    for ip in ips {
+        if !endpoints
+            .iter()
+            .any(|e: &std::net::SocketAddr| e.is_ipv4() == ip.is_ipv4())
+        {
+            endpoints.push(ip)
+        }
+    }
+    for ip in endpoints {
+        let mut times = Vec::new();
+        for attempt in 0..3 {
+            let start = Instant::now();
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(ip))
+                    .await;
+            if let Ok(Ok(stream)) = result {
+                times.push(start.elapsed().as_millis() as u64);
+                drop(stream);
+            } else if attempt == 0 && ip.is_ipv6() {
+                break;
+            }
+        }
+        if let Some(ms) = ping_median(times) {
+            return Ok(ms);
+        }
+    }
+    Err("TCP: нет двух успешных соединений".into())
+}
+
 async fn measure_http(port: u16, opts: &Probe, url: reqwest::Url) -> Result<u64, String> {
     let proxy =
         reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(opts.timeout.unwrap_or(7).clamp(1,60)))
+        .timeout(Duration::from_secs(opts.timeout.unwrap_or(7).clamp(1, 60)))
         .pool_max_idle_per_host(if opts.mode == "keepalive" { 1 } else { 0 })
         .build()
         .map_err(|_| "HTTP client")?;
@@ -116,20 +170,23 @@ async fn measure_http(port: u16, opts: &Probe, url: reqwest::Url) -> Result<u64,
         };
         let now = Instant::now();
         match request.send().await {
-            Ok(mut r) if r.status().is_success() => {
+            Ok(mut r) if probe_status_ok(url.path(), r.status()) => {
                 let ms = now.elapsed().as_millis() as u64;
-                best = Some(best.map_or(ms, |b: u64| b.min(ms)));
+                // Measure time to headers. Validate the response before recording it.
                 if opts.mode == "keepalive" {
                     let mut size = 0;
-                    while let Ok(Some(chunk)) = r.chunk().await {
+                    while let Some(chunk) =
+                        r.chunk().await.map_err(|e| e.without_url().to_string())?
+                    {
                         size += chunk.len();
                         if size > 1048576 {
                             break;
                         }
                     }
                 }
+                best = Some(best.map_or(ms, |b: u64| b.min(ms)));
             }
-            Ok(r) => error = r.status().to_string(),
+            Ok(r) => error = format!("HTTP {} · unexpected response", r.status()),
             Err(e) => error = e.without_url().to_string(),
         }
     }
@@ -148,28 +205,50 @@ pub async fn vpn_ping(
     let p = list.get(id).ok_or("Нет профиля")?;
     let addr = p.address()?;
     if let Some(opts) = probe {
-        match opts.kind.as_str(){
-            "ICMP"=>return powershell("$r=[Net.NetworkInformation.Ping]::new().Send($env:VPN_TEST_HOST,4000); if($r.Status -eq 'Success'){$r.RoundtripTime}",addr.0).await?.parse().map_err(|_|"ICMP timeout".into()),
-            "GET"|"HEAD"=>{
-                let mut session=Session::new()?;
-                let result=via_proxy(&state,p,&opts,&mut session).await;
+        match opts.kind.as_str() {
+            "ICMP" => {
+                let raw=powershell(r#"$p=[Net.NetworkInformation.Ping]::new()
+try {
+    $hostName=$env:VPN_TEST_HOST.Trim('[',']')
+    $ip=[Net.Dns]::GetHostAddresses($hostName) | Sort-Object { if($_.AddressFamily -eq 'InterNetwork'){0}else{1} } | Select-Object -First 1
+    for($i=0;$i -lt 3;$i++) { try { $r=$p.Send($ip,1800); if($r.Status -eq 'Success'){$r.RoundtripTime} } catch {} }
+} finally { $p.Dispose() }"#,addr.0).await?;
+                return ping_median(raw.lines().filter_map(|s| s.trim().parse().ok()).collect())
+                    .ok_or_else(|| "ICMP: нет двух ответов из трёх".into());
+            }
+            "GET" | "HEAD" => {
+                let mut session = Session::new()?;
+                let result = via_proxy(&state, p, &opts, &mut session).await;
                 session.stop().await;
-                return result
-            },
-            _=>{}
+                return result;
+            }
+            _ => {}
         }
     }
-    let t = Instant::now();
-    tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(addr))
-        .await
-        .map_err(|_| "TCP timeout")?
-        .map_err(|_| "TCP недоступен")?;
-    Ok(t.elapsed().as_millis() as u64)
+    tcp_ping(addr).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn ping_checks() {
+        assert_eq!(ping_median(vec![23, 800, 21]), Some(23));
+        assert_eq!(ping_median(vec![0]), None);
+        assert_eq!(ping_median(vec![0, 0, 1]), Some(0));
+        assert_eq!(ping_median(vec![22, 40]), Some(40));
+        assert!(!probe_status_ok("/generate_204", reqwest::StatusCode::OK));
+        assert!(probe_status_ok(
+            "/generate_204",
+            reqwest::StatusCode::NO_CONTENT
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(
+            tcp_ping(("127.0.0.1", listener.local_addr().unwrap().port()))
+                .await
+                .is_ok()
+        );
+    }
     #[tokio::test]
     async fn proxy_request_modes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -229,15 +308,37 @@ mod tests {
 pub async fn exit_diagnostics() -> [bool; 3] {
     async fn probe(ip: &str) -> bool {
         let url = format!("https://{ip}/cdn-cgi/trace");
-        let Ok(client) = reqwest::Client::builder().no_proxy()
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(6)).build() else { return false };
-        let Ok(response) = client.get(url).send().await else { return false };
-        response.status().is_success() && response.text().await.is_ok_and(|s|
-            s.lines().any(|l| l.strip_prefix("ip=").and_then(|v|v.parse::<std::net::IpAddr>().ok())
-                .is_some_and(|addr|addr.is_ipv6() == ip.starts_with('['))))
+            .timeout(Duration::from_secs(6))
+            .build()
+        else {
+            return false;
+        };
+        let Ok(response) = client.get(url).send().await else {
+            return false;
+        };
+        response.status().is_success()
+            && response.text().await.is_ok_and(|s| {
+                s.lines().any(|l| {
+                    l.strip_prefix("ip=")
+                        .and_then(|v| v.parse::<std::net::IpAddr>().ok())
+                        .is_some_and(|addr| addr.is_ipv6() == ip.starts_with('['))
+                })
+            })
     }
-    let (a,b,d) = tokio::join!(probe("1.1.1.1"),probe("[2606:4700:4700::1111]"),
-        tokio::time::timeout(Duration::from_secs(6),tokio::net::lookup_host(("example.com",443))));
-    [a,b,d.is_ok_and(|r| r.is_ok_and(|mut it| it.next().is_some()))]
+    let (a, b, d) = tokio::join!(
+        probe("1.1.1.1"),
+        probe("[2606:4700:4700::1111]"),
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio::net::lookup_host(("example.com", 443))
+        )
+    );
+    [
+        a,
+        b,
+        d.is_ok_and(|r| r.is_ok_and(|mut it| it.next().is_some())),
+    ]
 }

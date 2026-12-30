@@ -24,6 +24,7 @@ import { Sidebar, NavTab, NAV_ORDER } from "./components/Sidebar";
 import { createEngineUptime, UptimeContext } from './components/EngineUptime';
 import { ThemeContext, ThemeId, applyTheme, readStoredTheme } from "./utils/theme";
 import { useUiScale, uiScaleStyle } from "./utils/uiScale";
+import { recordQuality } from './utils/tuneMemory';
 import { acceptReport, defaultTargets, initialProbes, targets, type Target } from './utils/probeHistory';
 import { TopBar } from "./components/TopBar";
 import { useAutoTune } from "./components/AutoTuneModal";
@@ -166,6 +167,11 @@ export const App: React.FC = () => {
   });
 
   const [{ diagnostics, history }, setDiagnostics] = React.useReducer(acceptReport, initialProbes);
+  const lastNet=React.useRef(network?.id);
+  useEffect(()=>{
+    if(lastNet.current===network?.id && !isProbeCycleRunning())recordQuality(network?.id??null,diagnostics);
+    lastNet.current=network?.id;
+  },[diagnostics,network?.id]);
 
   const [strategies, setStrategies] = useState<LuaStrategy[]>([]);
   // Recovery runs once per process and may finish after the user leaves

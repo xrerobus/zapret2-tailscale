@@ -31,6 +31,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import { notifyUser } from "./notify";
 import { formatErrorMessage } from './error';
+import { ordered, preferences, recordQuality } from './tuneMemory';
 import { readNetwork } from './network';
 import { AUTO_TUNE_CANDIDATES } from "../components/DiagnosticsCard";
 import {
@@ -46,6 +47,7 @@ import {
   probeYtDiscScore,
   pickWinner,
   runHeadlessAutoTune,
+  verifyAutomaticSwitch,
 } from "./watchdog";
 import type {
   DiagnosticsReport,
@@ -152,6 +154,7 @@ export function useWatchdog(options: UseWatchdogOptions): void {
       previousFailure.current = null;
       return;
     }
+    recordQuality(network.id,report);
     const bad = degradedServices(report);
     const previous = previousFailure.current;
     const repeated = previous && sameRun(before, previous.run)
@@ -171,8 +174,10 @@ export function useWatchdog(options: UseWatchdogOptions): void {
     cancelled: () => boolean
   ): Promise<void> {
     try {
+      const memory=preferences(optsRef.current.networkId??null,'all');
+      if(memory.pin===trigger.active_strategy)return;
       const cycle = await runHeadlessAutoTune({
-        candidates: AUTO_TUNE_CANDIDATES,
+        candidates: ordered(AUTO_TUNE_CANDIDATES,memory),
         trigger,
         isCancelled: cancelled,
         networkId: optsRef.current.networkId ?? null,
@@ -232,6 +237,20 @@ export function useWatchdog(options: UseWatchdogOptions): void {
       // so toast only after verifying the engine actually moved.
       const st = await liveStatus();
       if (!runningPreset(st) || st.active_strategy !== winner.strategy_id || st.engine_revision !== current.engine_revision) return;
+      // Only undo our own automatic change. Never override a user action,
+      // network change, modal or a restarted process.
+      const superseded=async()=>cancelled() || isProbeCycleRunning() ||
+        !sameRun(await liveStatus(),st) || (await readNetwork()).id!==o3.networkId;
+      const decision = await verifyAutomaticSwitch(currentScore, superseded,
+        () => invoke<DiagnosticsReport>('refresh_probes'));
+      if(decision==='cancel' || cancelled() || isProbeCycleRunning())return;
+      if(decision==='rollback'){
+        await o3.onApplyStrategy(currentId,{silent:true,expected:st});
+        const after=await liveStatus();
+        if(runningPreset(after)&&after.active_strategy===currentId)
+          await notifyUser(tRef.current.notify.watchdogSwitchedTitle,'↩ '+fromName);
+        return;
+      }
       const tt = tRef.current;
       const body = fromName
         ? tt.notify.watchdogSwitchedBody

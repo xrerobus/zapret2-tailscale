@@ -1,3 +1,5 @@
+import { preferences, ordered, change, read, type RunMode } from '../utils/tuneMemory';
+import { TunePanel, RatePreset } from './TunePanel';
 import React, { useState, useCallback, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Sparkles, Zap, Loader2, X, HelpCircle, RotateCw } from "lucide-react";
@@ -131,10 +133,11 @@ export function probeGoalScore(result: StrategyProbeResult, goal: AutoTuneGoal):
     : statusScore(result.youtube_status) + statusScore(result.discord_status) + statusScore(result.voice_status);
 }
 
-export function AutoTuneGoalSelect({ value, onChange, disabled }: {
+export function AutoTuneGoalSelect({ value, onChange, disabled, onStart }: {
   value: AutoTuneGoal;
   onChange: (goal: AutoTuneGoal) => void;
   disabled?: boolean;
+  onStart?:(id:string)=>void;
 }) {
   const { t, language } = useI18n();
   const [mix, setMix] = useState(duoEnabled);
@@ -158,6 +161,7 @@ export function AutoTuneGoalSelect({ value, onChange, disabled }: {
       <Sparkles size={12} className="text-sun2" aria-hidden="true"/>
       {({ru:'Комбинировать стратегии',uk:'Поєднувати стратегії',en:'Combine strategies'})[language]}
     </label>}
+    <TunePanel goal={value} disabled={disabled} onStart={onStart}/>
     {value === 'all' && mix && <details className="basis-full text-ink4">
       <summary className="cursor-pointer hover:text-ink2">
         {({ru:'Как работает подбор пары?',uk:'Як працює підбір пари?',en:'How are pairs selected?'})[language]}
@@ -246,7 +250,69 @@ function compareGoalResults(a: StrategyProbeResult, b: StrategyProbeResult, goal
 }
 
 
-type Trial = StrategyProbeResult & { mean?: number; jitter?: number; samples?: [number, number] };
+type ExtraCheck = { gateway_ms:number|null; udp_received:number|null; video_mbps:number|null; video_attempted:boolean; video_status?:string; control_bytes?:number|null;control_ms?:number|null };
+type Trial = StrategyProbeResult & { mean?:number; jitter?:number; samples?:number[]; checks?:ExtraCheck[]; finalist?:boolean; completed?:number };
+
+function shortlist(rows: Trial[], goal: AutoTuneGoal, current?:string|null, ratings:Record<string,string>={}) {
+  const valid = rows.filter(r=>measured(r)&&r.samples&&probeGoalScore(r,goal)>0);
+  const rating = (r:Trial) => ratings[r.strategy_id]==='good'?1:
+    ratings[r.strategy_id] && (goal==='all'||ratings[r.strategy_id]===goal)?-1:0;
+  const selected=new Set<string>();
+  const byQuality=(stable:boolean)=>rankTrials(valid,goal,stable).sort((a,b)=>
+    Number(confirmsGoal(b,goal))-Number(confirmsGoal(a,goal)) ||
+    probeGoalScore(b,goal)-probeGoalScore(a,goal) || rating(b)-rating(a));
+  const stable=byQuality(true), speed=byQuality(false);
+  for(let i=0;i<valid.length && selected.size<5;i++){
+    selected.add(stable[i].strategy_id);
+    if(selected.size<5)selected.add(speed[i].strategy_id);
+  }
+  if(current && rows.some(r=>r.strategy_id===current && measured(r)))selected.add(current);
+  return [...selected];
+}
+
+function summarizeFinal(rows:StrategyProbeResult[], goal:AutoTuneGoal, checks:ExtraCheck[]):Trial {
+  if(rows.length!==5 || rows.some(r=>r.strategy_id!==rows[0].strategy_id))throw Error('Incomplete final');
+  const out:Trial={...rows[0],finalist:true,checks,completed:rows.filter(r=>confirmsGoal(r,goal)).length};
+  const totals=rows.map(()=>0), counts=rows.map(()=>0);
+  let spread=0;
+  for(const name of ['youtube','discord','voice'] as const){
+    const status=`${name}_status` as const, ms=`${name}_ms` as const;
+    const values=rows.map(r=>r[ms]).filter((n):n is number=>typeof n==='number'&&Number.isFinite(n));
+    out[status]=rows.reduce((worst,r)=>statusScore(r[status])<statusScore(worst)?r[status]:worst,rows[0][status]);
+    out[ms]=values.length?Math.round(values.reduce((a,b)=>a+b)/values.length):null;
+    if(goal!=='all' && (goal==='youtube')!==(name==='youtube'))continue;
+    if(values.length!==5)out[status]='blocked';
+    if(values.length>1)spread=Math.max(spread,Math.max(...values)-Math.min(...values));
+    rows.forEach((r,i)=>{
+      const value=r[ms];
+      if(value!=null && Number.isFinite(value) && statusScore(r[status])){totals[i]+=value;counts[i]++}
+    });
+  }
+  if(rows.some(r=>!measured(r)))out.engine_running=false;
+  out.score=probeGoalScore(out,'all');
+  out.average_ping_ms=null;
+  const count=counts.reduce((a,b)=>a+b,0);
+  if(count && measured(out)){
+    out.mean=totals.reduce((a,b)=>a+b)/count;
+    out.samples=totals.flatMap((v,i)=>counts[i]?[Math.round(v/counts[i])]:[]);
+    out.average_ping_ms=Math.round(out.mean);
+    out.jitter=spread;
+  }
+  return out;
+}
+
+function extraFailures(r:Trial,goal:AutoTuneGoal){
+  return (r.checks??[]).reduce((n,c)=>n+Number(goal!=='youtube'&&c.gateway_ms==null)
+    +Number(goal!=='discord'&&c.video_attempted&&c.video_mbps==null),0);
+}
+
+function keepWorking(current: Trial|undefined, best:Trial|null, goal:AutoTuneGoal){
+  return !!(current && best && current.strategy_id!==best.strategy_id && current.mean && best.mean &&
+    confirmsGoal(current,goal) && extraFailures(current,goal)<=extraFailures(best,goal)
+    && best.mean >= current.mean*0.9 && (current.jitter??Infinity)<=Math.max(60,(best.jitter??0)*2));
+}
+
+
 
 function combineTrials(first: StrategyProbeResult, second: StrategyProbeResult, goal: AutoTuneGoal): Trial {
   if (!measured(first) || !measured(second) || first.strategy_id !== second.strategy_id)
@@ -288,7 +354,10 @@ function rankTrials(rows: Trial[], goal: AutoTuneGoal, stable: boolean) {
   const coverage = (r: Trial) => (goal === 'discord' ? 0 : Number(statusScore(r.youtube_status) > 0))
     + (goal === 'youtube' ? 0 : Number(statusScore(r.discord_status) > 0) + Number(statusScore(r.voice_status) > 0));
   return [...rows].sort((a,b) => Number(measured(b)) - Number(measured(a))
+    || (b.completed??0)-(a.completed??0)
     || coverage(b) - coverage(a) || probeGoalScore(b, goal) - probeGoalScore(a, goal)
+    || Number(b.finalist===true)-Number(a.finalist===true)
+    || extraFailures(a,goal)-extraFailures(b,goal)
     || (stable ? (a.jitter ?? Infinity) - (b.jitter ?? Infinity) : 0)
     || (a.mean ?? Infinity) - (b.mean ?? Infinity)
     || (a.jitter ?? Infinity) - (b.jitter ?? Infinity)
@@ -347,6 +416,7 @@ export function useAutoTune({
     total: number;
     id: string;
   } | null>(null);
+  const [resultNet, setResultNet] = useState<string|null>(null);
   const [probeResults, setProbeResults] = useState<StrategyProbeResult[] | null>(null);
   const [baseline,setBaseline]=useState<StrategyProbeResult>();
   // Keep the measured goal with the results, even if the launch selector changes.
@@ -357,14 +427,6 @@ export function useAutoTune({
   const [screenResults, setScreenResults] = useState<StrategyScreenResult[] | null>(null);
   const [isAutoTuneModalOpen, setIsAutoTuneModalOpen] = useState(false);
   // Fast mode confirms early candidates before scanning the whole pool.
-  // The ref mirrors the checkbox so the running loop reads the
-  // live value — state captured at loop start would be stale.
-  const [fastMode, setFastMode] = useState(false);
-  const fastModeRef = useRef(false);
-  const handleFastModeChange = useCallback((checked: boolean) => {
-    setFastMode(checked);
-    fastModeRef.current = checked;
-  }, []);
   const autoTuneCancelRef = useRef(false);
   const autoTuneRunningRef = useRef(false);
   // Navigating away unmounts the only UI that can cancel this loop. Finish
@@ -430,6 +492,9 @@ export function useAutoTune({
     let networkId: string | null = null;
     let selectionToken: string | null = null;
     let priority: string | undefined;
+    const mode=read<RunMode>('mode','full');
+    let cached:string[]=[];
+    let prefs=preferences(null,goal);
     try {
       let st = await liveStatus();
       for (
@@ -455,7 +520,17 @@ export function useAutoTune({
       networkId = network?.id ?? null;
       selectionToken = network?.selection_token ?? null;
       candidates = preferCandidate(candidates, network, goal);
-      priority = network?.preferred_strategies?.[goal] ?? network?.preferred_strategy ?? undefined;
+      prefs=preferences(networkId,goal);
+      setResultNet(networkId);
+      candidates=ordered(candidates,prefs);
+      priority = prefs.pin || network?.preferred_strategies?.[goal] || network?.preferred_strategy || undefined;
+      cached=(prefs.history.find(h=>h.mode!=='compare')?.ids??[]).filter(id=>candidates.includes(id)).slice(0,5);
+      if(mode==='compare'){
+        const pair=read<string[]>('pair',[]);
+        const installed=await installedCandidates(pair);
+        candidates=[...new Set(pair.filter(id=>installed.includes(id)))];
+        if(candidates.length!==2)throw Error('Выберите два разных установленных пресета');
+      }
     } catch (err) {
       console.error("Auto-tune pre-check error:", err);
       reportError(formatErrorMessage(err));
@@ -471,7 +546,7 @@ export function useAutoTune({
     setScreenResults(null);
     setClassifierBusy(false);
     setIsAutoTuneModalOpen(true);
-    const results: StrategyProbeResult[] = [];
+    const results: Trial[] = [];
     const screened: StrategyScreenResult[] = [];
     const confirmed = new Set<string>();
     let probedAny = false;
@@ -542,18 +617,48 @@ export function useAutoTune({
       return !aborted && confirmsGoal(combined, goal);
     };
     try {
-      if (runningPreset(initial) && initial.active_strategy && await canContinue()) {
+      const original=runningPreset(initial)?initial.active_strategy:null;
+      const manual=mode==='compare';
+      const quick=mode==='quick';
+      if(!quick){
+        const scan=async(ids:string[])=>{
+          const first:Trial[]=[];
+          for(const [i,id] of ids.entries()){
+            if(aborted||!await canContinue()){aborted=true;return}
+            setAutoTuneProgress({phase:'final',index:i+1,total:ids.length,id:'1/2 · '+id});
+            probedAny=true;
+            await probeOnce(id,i===0 && id===original && results.length===0);
+            first.push(results[results.length-1]);
+          }
+          const viable=first.filter(r=>measured(r)&&probeGoalScore(r,goal)>0);
+          for(const [i,r] of viable.entries()){
+            if(aborted||!await canContinue()){aborted=true;return}
+            setAutoTuneProgress({phase:'final',index:i+1,total:viable.length,id:'2/2 · '+r.strategy_name});
+            await probeOnce(r.strategy_id,false);
+            results[results.indexOf(r)]=combineTrials(r,results.pop()!,goal);
+          }
+        };
+        if(mode==='recent' && cached.length){
+          await scan([...new Set([...(original?[original]:[]),...cached])]);
+        }
+        if(!aborted && !results.some(r=>confirmsGoal(r,goal))){
+          await scan([...new Set([...(original&&!manual?[original]:[]),...candidates])].filter(id=>!confirmed.has(id)));
+        }
+        candidates=[];
+        if(original)setBaseline(results.find(r=>r.strategy_id===original));
+      }
+      if (quick && runningPreset(initial) && initial.active_strategy && await canContinue()) {
         const id=initial.active_strategy;
         setAutoTuneProgress({phase:'final',index:1,total:1,id});
         probedAny=true;
         const perfect=await confirmCandidate(id,true);
         setBaseline(results[0]);
-        earlyWinner = perfect && fastModeRef.current
+        earlyWinner = perfect && quick
           && (!priority || priority === id || !candidates.includes(priority));
         candidates=candidates.filter(key=>key!==id);
       }
       // Only quick mode uses lightweight screening.
-      for (let i = 0; !aborted && !earlyWinner && fastModeRef.current && i < candidates.length; i++) {
+      for (let i = 0; !aborted && !earlyWinner && quick && i < candidates.length; i++) {
         if (!await canContinue()) {
           aborted = true;
           break;
@@ -590,7 +695,7 @@ export function useAutoTune({
           }
           // Confirm while the screened process is still running. Limit
           // early work so difficult networks retain the ranked fallback.
-          if (fastModeRef.current && confirmed.size < AUTO_TUNE_EARLY_CONFIRM_LIMIT && isViableScreen(res, goal)) {
+          if (quick && confirmed.size < AUTO_TUNE_EARLY_CONFIRM_LIMIT && isViableScreen(res, goal)) {
             if (!await canContinue()) {
               aborted = true;
               break;
@@ -598,7 +703,7 @@ export function useAutoTune({
             setAutoTuneProgress({ phase: "final", index: confirmed.size + 1, total: AUTO_TUNE_EARLY_CONFIRM_LIMIT, id });
             const perfect = await confirmCandidate(id, true);
             if (aborted) break;
-            if (perfect && fastModeRef.current) {
+            if (perfect && quick) {
               earlyWinner = true;
               break;
             }
@@ -620,7 +725,7 @@ export function useAutoTune({
       }
       // Full mode bypasses lightweight screening entirely.
       const finalists = aborted || autoTuneCancelRef.current || earlyWinner ? []
-        : finalIds(candidates, screened, confirmed, fastModeRef.current, goal);
+        : finalIds(candidates, screened, confirmed, quick, goal);
       for (let i = 0; i < finalists.length; i++) {
         if (!await canContinue()) {
           aborted = true;
@@ -630,9 +735,9 @@ export function useAutoTune({
         setAutoTuneProgress({ phase: "final", index: i + 1, total: finalists.length, id });
         probedAny = true;
         const perfect = await confirmCandidate(id, false);
-        if (aborted || (fastModeRef.current && perfect)) break;
+        if (aborted || (quick && perfect)) break;
       }
-      if (!aborted && !autoTuneCancelRef.current && goal === 'all' && duoEnabled()) {
+      if (!aborted && !autoTuneCancelRef.current && !manual && goal === 'all' && duoEnabled()) {
         const ids = duoCandidates(results, screened);
         const pairs = ids.length ? await invoke<string[]>('compatible_duos', { ids }) : [];
         for (const [index, id] of pairs.entries()) {
@@ -641,6 +746,41 @@ export function useAutoTune({
           setAutoTuneProgress({ phase: 'duo', index: index+1, total: pairs.length, id: names.join(' + ') });
           probedAny = true;
           if (await confirmCandidate(id, false) || aborted) break;
+        }
+      }
+      if(!aborted && !autoTuneCancelRef.current && !quick){
+        const picks=manual?results.filter(measured).map(r=>r.strategy_id):
+          shortlist(results,goal,original,prefs.ratings);
+        if(!manual && prefs.pin && !picks.includes(prefs.pin) && results.some(r=>r.strategy_id===prefs.pin&&r.samples&&confirmsGoal(r,goal))){
+          const index=picks.length-1-Number(picks[picks.length-1]===original);
+          if(index>=0)picks[index]=prefs.pin;
+        }
+        const series=new Map(picks.map(id=>[id,{rows:[] as Trial[],checks:[] as ExtraCheck[]}]));
+        let index=0;
+        for(let round=0;round<5 && !aborted;round++){
+          const order=[...picks];
+          for(let i=order.length-1;i>0;i--){
+            const j=Math.floor(Math.random()*(i+1));
+            [order[i],order[j]]=[order[j],order[i]];
+          }
+          for(const id of order){
+            if(aborted||!await canContinue()){aborted=true;break}
+            const group=series.get(id)!;
+            setAutoTuneProgress({phase:'final',index:++index,total:5*picks.length,id:(round+1)+'/5 · '+(results.find(r=>r.strategy_id===id)?.strategy_name??id)});
+            await probeOnce(id,false);
+            const row=results.pop()!;
+            group.rows.push(row);
+            if(!aborted && measured(row) && row.engine_pid && (round===0 || round===4)){
+              const checks=await invoke<ExtraCheck>('finalist_diagnostics',{strategyId:id,pid:row.engine_pid,networkId,
+                withVideo:round===0 && goal!=='discord' && !read<boolean>('skipVideo',false)});
+              if(checks)group.checks.push(checks);
+            }
+          }
+        }
+        if(!aborted)for(const [id,group] of series){
+          const row=summarizeFinal(group.rows,goal,group.checks);
+          results[results.findIndex(r=>r.strategy_id===id)]=row;
+          if(id===original)setBaseline(row);
         }
       }
     } catch (err) {
@@ -668,8 +808,8 @@ export function useAutoTune({
         }
       }
       // Only a completed search can update the network, after restoration.
-      if (!aborted && !autoTuneCancelRef.current && networkId && selectionToken) {
-        const eligible = results.filter((r: Trial) => r.samples && confirmsGoal(r, goal));
+      if (!aborted && !autoTuneCancelRef.current && networkId && selectionToken && mode!=='compare') {
+        const eligible = results.filter(r => (!results.some(x=>x.finalist)||r.finalist) && r.samples && confirmsGoal(r, goal) && !extraFailures(r,goal));
         if (eligible.length) {
           const stable = rankTrials(eligible, goal, true)[0].strategy_id;
           const fast = rankTrials(eligible, goal, false)[0].strategy_id;
@@ -690,6 +830,14 @@ export function useAutoTune({
       else {
         // The results panel is hidden during the run. Publish once after
         // restoration, retaining first-round errors if nobody qualified.
+        const top=rankTrials(results.filter(r=>measured(r)&&r.samples&&confirmsGoal(r,goal)&&!extraFailures(r,goal)),goal,true);
+        const best=top.find(r=>!results.some(x=>x.finalist)||r.finalist);
+        if(networkId && best){
+          const quick=rankTrials(top.filter(r=>!best.finalist||r.finalist),goal,false)[0];
+          const entry={at:Date.now(),stable:best.strategy_id,fast:quick.strategy_id,mean:best.average_ping_ms??0,mode,
+            ids:top.slice(0,5).map(r=>r.strategy_id)};
+          change(networkId,goal,{history:[entry,...prefs.history].slice(0,30)});
+        }
         setScreenResults(screened);
         setProbeResults(results);
       }
@@ -708,9 +856,10 @@ export function useAutoTune({
 
   const sortedProbeResults = React.useMemo(() => rankTrials((probeResults ?? [])
     .filter(r => !r.strategy_id.startsWith('duo:') || confirmsGoal(r,'all')), runGoal, true), [probeResults, runGoal]);
-  const fastest = rankTrials(sortedProbeResults, runGoal, false).find(r => measured(r) && r.samples && probeGoalScore(r,runGoal) > 0);
+  const competing=sortedProbeResults.some(r=>r.finalist)?sortedProbeResults.filter(r=>r.finalist):sortedProbeResults;
+  const fastest = rankTrials(competing, runGoal, false).find(r => measured(r) && r.samples && probeGoalScore(r,runGoal) > 0);
   const duoAttempts = probeResults?.filter(r => r.strategy_id.startsWith('duo:')) ?? [];
-  const autoTuneWinner = sortedProbeResults.find(r => measured(r) && r.samples && probeGoalScore(r, runGoal) > 0) ?? null;
+  const autoTuneWinner = competing.find(r => measured(r) && r.samples && probeGoalScore(r, runGoal) > 0) ?? null;
   const evidence = sortedProbeResults.length ? sortedProbeResults : screenResults;
   const offerClassifier = shouldOfferClassifier(evidence, autoTuneWinner);
   const rerun = () => {
@@ -758,15 +907,7 @@ export function useAutoTune({
                 </div>
                 {autoTuneProgress && <progress className="block h-1.5 w-full accent-accent" aria-label={t.diagnostics.autoTuneModalTitle}
                   max={autoTuneProgress.total} value={autoTuneProgress.index}/>}
-                <label className="flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={fastMode}
-                    onChange={(e) => handleFastModeChange(e.target.checked)}
-                    className="h-4 w-4 rounded accent-accent cursor-pointer"
-                  />
-                  <span className="text-xs text-ink4">{t.diagnostics.autoTuneFastMode}</span>
-                </label>
+
                 <button
                   type="button"
                   onClick={handleCancelAutoTune}
@@ -796,19 +937,17 @@ export function useAutoTune({
                     : ({ru:'Ни одна комбинация не прошла все проверки. Ниже обычные стратегии.',uk:'Жодна комбінація не пройшла всі перевірки.',en:'No combination passed every check. Showing individual strategies.'})[language]}
                 </div>}
                 <p className="mt-2 text-[11px] leading-relaxed text-ink4">{t.diagnostics.autoTuneScope}</p>
-                {autoTuneWinner && !confirmsGoal(autoTuneWinner, runGoal) && (
+                {autoTuneWinner?.finalist && <p className="mt-1 text-[11px] text-ink3">
+                  {{ru:'Сначала учитываем число успешных раундов. Ø — среднее по полученным HTTP-ответам, Δ max — наибольший разброс для одного сервиса. × — сбой, прочерк — нет данных.',uk:'Спочатку враховуємо успішні раунди. Ø — середнє отриманих відповідей HTTP, Δ max — найбільший розкид для одного сервісу. × — збій, риска — немає даних.',en:'Successful rounds come first. Ø averages received HTTP responses. Δ max is the largest spread for one service. × means failure, a dash means unavailable.'}[language]}
+                </p>}
+                {autoTuneWinner && (!confirmsGoal(autoTuneWinner, runGoal)||extraFailures(autoTuneWinner,runGoal)>0) && (
                   <p role="status" className="mt-2 text-xs text-ink2">{t.diagnostics.autoTunePartial}</p>
                 )}
-                <label className="mt-3 flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={fastMode}
-                    onChange={(e) => handleFastModeChange(e.target.checked)}
-                    className="h-4 w-4 rounded accent-accent cursor-pointer"
-                  />
-                  <span className="text-xs text-ink4">{t.diagnostics.autoTuneFastMode}</span>
-                </label>
 
+
+                {keepWorking(baseline,autoTuneWinner,runGoal) && <p className="mt-3 rounded-panel bg-cardin p-3 text-xs text-emerald-400">
+                  {({ru:'Текущая стратегия работает хорошо. Можно оставить',uk:'Поточна стратегія працює добре. Можна залишити',en:'Your current preset works well. Keep'})[language]} {baseline?.strategy_name}
+                </p>}
                 {autoTuneWinner && <div className="grid gap-2 my-3 text-xs">
                   {([['stable', autoTuneWinner], ['fast', fastest]] as const).map(([kind, row]) => row && (
                     <button key={kind} disabled={!onSelectAndStartStrategy}
@@ -888,9 +1027,25 @@ export function useAutoTune({
                               : "border-raise bg-cardin/40 opacity-70"
                         }`}
                       >
+                        {res.checks?.length ? <div className="text-ink3 mb-2">
+                          WS {res.checks.map(c=>c.gateway_ms??'×').join(' / ')} ms · STUN {res.checks.map(c=>c.udp_received==null?'—':c.udp_received+'/5').join(' · ')}
+                          {res.checks[0].video_status!=='off' && <div>
+                            Googlevideo · {res.checks[0].video_mbps!=null ? res.checks[0].video_mbps.toFixed(1)+' Mbps'
+                              : res.checks[0].video_status==='no_url'
+                                ? ({ru:'нет прямого адреса сегмента',uk:'немає прямої адреси сегмента',en:'no direct segment URL'})[language]
+                                : res.checks[0].video_attempted?'×':'—'}
+                          </div>}
+                          {res.checks[0].video_status==='no_url' && <div>
+                            Cloudflare · {res.checks[0].control_ms
+                              ? (4194.304/res.checks[0].control_ms).toFixed(1)+' Mbps'
+                              : res.checks[0].control_bytes!=null ? Math.floor(res.checks[0].control_bytes/1024)+' / 512 KiB · ×' : '—'}
+                          </div>}
+                        </div>:null}
+                        <RatePreset net={resultNet} goal={runGoal} id={res.strategy_id}/>
                         <div className="flex items-center justify-between mb-1.5">
                           <span className="font-semibold text-ink">
                             {res.strategy_name}
+                            {res.finalist && <span className="ml-2 text-accent">{res.completed}/5</span>}
                             {res.samples && <span className="ml-2 text-ink3">{res.samples.join(' / ')} ms</span>}
                             {isWinner && (
                               <span className="ml-2 rounded-full bg-emerald-500/20 border border-emerald-500/40 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">

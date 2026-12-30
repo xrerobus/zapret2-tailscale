@@ -497,9 +497,10 @@ async fn main() {
                 None => tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).expect("Failed to load embedded tray icon"),
             };
 
+            let icon = tauri::image::Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height());
             let tray = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .icon(icon)
+                .icon(icon.clone())
                 .tooltip("zapret2")
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app_h, event| {
@@ -592,20 +593,62 @@ async fn main() {
             let guard_tray = tray;
             let guard_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut paused_state: Option<bool> = None;
+                let mut last_tooltip = String::new();
+                let mut last_color = None;
                 let mut exit_state: Option<String> = None;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     let backend = guard_app.state::<AppState>().backend.read().clone();
                     let (status, _) = backend.status_with_freshness().await;
                     let paused = status.exit_guard.paused || status.exit_guard.resume_pending;
-                    if paused_state != Some(paused) {
-                        let _ = guard_tray.set_tooltip(Some(if paused {
-                            "zapret2 — пауза: активен exit-node Tailscale"
-                        } else {
-                            "zapret2"
-                        }));
-                        paused_state = Some(paused);
+                    let mut color = None;
+                    let tooltip = if paused {
+                        "zapret2 — пауза: активен exit-node Tailscale".to_string()
+                    } else if status.pid.is_none() {
+                        "zapret2 — остановлен".to_string()
+                    } else {
+                        let report = guard_app.state::<AppState>().diagnostics.get_report();
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                        use crate::engine::probes::ProbeStatus;
+                        let pair = [&report.youtube, &report.discord];
+                        if pair.iter().all(|m| now.saturating_sub(m.last_checked_epoch)<=120 && m.status!=ProbeStatus::Checking) {
+                            color = Some(if pair.iter().any(|m| m.status==ProbeStatus::Blocked) {
+                                [246u8,85,96,255]
+                            } else if pair.iter().any(|m| m.status==ProbeStatus::Degraded) {
+                                [249,179,50,255]
+                            } else { [46,212,143,255] });
+                        }
+                        let label = |m: &crate::engine::probes::ProbeMetric| {
+                            if now.saturating_sub(m.last_checked_epoch)>120 { return "—".to_owned(); }
+                            match m.status {
+                                crate::engine::probes::ProbeStatus::Operational => format!("{} ms", m.latency_ms.unwrap_or_default()),
+                                crate::engine::probes::ProbeStatus::Degraded => "медленно".to_string(),
+                                crate::engine::probes::ProbeStatus::Blocked => "нет ответа".to_string(),
+                                _ => "—".to_string(),
+                            }
+                        };
+                        format!("zapret2 · YouTube {} · Discord {}",label(&report.youtube),label(&report.discord))
+                    };
+                    if color != last_color {
+                        let (w,h) = (icon.width() as usize,icon.height() as usize);
+                        let mut pixels = icon.rgba().to_vec();
+                        if let Some(rgba) = color {
+                            let radius = w.min(h)/5;
+                            for y in h-2*radius..h {
+                                for x in w-2*radius..w {
+                                    let dist = x.abs_diff(w-radius).pow(2)+y.abs_diff(h-radius).pow(2);
+                                    if dist <= radius*radius {
+                                        let offset=4*(y*w+x);
+                                        pixels[offset..offset+4].copy_from_slice(&rgba);
+                                    }
+                                }
+                            }
+                        }
+                        let badge = tauri::image::Image::new_owned(pixels,w as u32,h as u32);
+                        if guard_tray.set_icon(Some(badge)).is_ok(){last_color=color}
+                    }
+                    if last_tooltip != tooltip && guard_tray.set_tooltip(Some(tooltip.as_str())).is_ok() {
+                        last_tooltip = tooltip;
                     }
                     let raw = if crate::tailscale::cli::is_installed() {
                         crate::tailscale::cli::status_json().await.ok()
@@ -678,6 +721,7 @@ async fn main() {
             commands::get_log_file_path,
             commands::ping_custom_target,
             commands::probe_strategy,
+            commands::finalist_diagnostics,
             commands::probe_strategy_screen,
             commands::classify_target,
             commands::cancel_classify_target,

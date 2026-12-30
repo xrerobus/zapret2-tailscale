@@ -45,9 +45,16 @@ function usePreferences() {
   }
   return {mode, active:mode === 'auto' ? calendar : mode, motion, save, failed};
 }
-const Context = React.createContext<ReturnType<typeof usePreferences> | null>(null);
+const Context = React.createContext<(ReturnType<typeof usePreferences> & {amount:number;setAmount:(v:number)=>void;compact:boolean;setCompact:(v:boolean)=>void}) | null>(null);
 export function SeasonProvider({children}: React.PropsWithChildren) {
   const value = usePreferences();
+  const [amount,setAmount]=React.useState(()=>Math.max(0,Math.min(100,Number(get(key+'.strength')??75))));
+  const [compact,setCompact]=React.useState(()=>get(key+'.compact')==='yes');
+  React.useEffect(()=>{
+    document.documentElement.style.setProperty('--season-factor',String(amount/75));
+    document.documentElement.classList.toggle('density-compact',compact);
+    try{localStorage.setItem(key+'.strength',String(amount));localStorage.setItem(key+'.compact',compact?'yes':'no')}catch{/* optional */}
+  },[amount,compact]);
   const [dialog,setDialog]=React.useState<HTMLDialogElement|null>(null);
   React.useEffect(()=>{
     const update=()=>setDialog(document.querySelector<HTMLDialogElement>('dialog[open]'));
@@ -56,7 +63,7 @@ export function SeasonProvider({children}: React.PropsWithChildren) {
     update();
     return ()=>observer.disconnect();
   },[]);
-  return <Context.Provider value={value}>
+  return <Context.Provider value={{...value,amount,setAmount,compact,setCompact}}>
     {children}
     {createPortal(<SeasonalArt/>,document.body)}
     {dialog&&createPortal(<SeasonalArt/>,dialog)}
@@ -65,7 +72,7 @@ export function SeasonProvider({children}: React.PropsWithChildren) {
 export function SeasonPicker() {
   const {language,t} = useI18n();
   const l = labels[language];
-  const {mode,active,motion,save,failed} = React.useContext(Context)!;
+  const {mode,active,motion,save,failed,amount,setAmount,compact,setCompact} = React.useContext(Context)!;
   return <section className="season-picker mt-5 border-t border-line pt-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="text-sm font-semibold text-ink">{l[0]}</h3>
@@ -81,6 +88,12 @@ export function SeasonPicker() {
           onClick={() => save(item,motion)}><Icon size={17} aria-hidden="true"/>{l[i+1]}</button>;
       })}
     </div>
+    <div className="mt-3 flex flex-wrap gap-4 text-xs text-ink2">
+      <label className="flex items-center gap-2">{{ru:'Интенсивность',uk:'Інтенсивність',en:'Intensity'}[language]}
+        <input type="range" min="0" max="100" step="5" value={amount} onChange={e=>setAmount(Number(e.target.value))} disabled={mode==='off'}/>{amount}%
+      </label>
+      <label><input type="checkbox" checked={compact} onChange={e=>setCompact(e.target.checked)}/> {{ru:'Компактный интерфейс',uk:'Компактний інтерфейс',en:'Compact layout'}[language]}</label>
+    </div>
     <p role="status" className="mt-2 text-xs text-ink3">
       {mode==='auto' ? l[7]+' · ' : ''}{l[modes.indexOf(active)+1]}
       {failed && ' · '+t.expert.storageError}
@@ -90,7 +103,7 @@ export function SeasonPicker() {
 
 export function SeasonalArt({hero=false}:{hero?:boolean}) {
   const prefs = React.useContext(Context);
-  if (!prefs || prefs.active==='off') return null;
+  if (!prefs || !prefs.amount || prefs.active==='off') return null;
   const {active,motion} = prefs;
   const Icon = icons[active];
   return <div aria-hidden="true" data-season={active} data-moving={motion}

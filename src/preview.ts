@@ -56,7 +56,7 @@ let simulatedPid = 1000;
 let engineRevision = 0;
 let autostart = false;
 const previewNetwork: NetworkContext = {
-  id: 'demo-network', kind: 'wifi', metered: false, economy_mode: 'auto', economy: false,
+  id: 'demo-network', selection_token:'demo', kind: 'wifi', metered: false, economy_mode: 'auto', economy: false,
   label: '', preferred_strategy: null, preferred_strategies: {}, verified_at: null,
 };
 const settings: AppSettings = { split_tunnel_mode: 'full', game_filter_tcp: '1024-65535', game_filter_udp: '1024-65535',
@@ -131,16 +131,6 @@ async function simulateProbe(id: string, screenOnly: boolean, reuseRunning: bool
     voice_ms: sameRun ? latency + 6 : null, score: !sameRun ? 0 : discordOk ? 6 : 5,
     average_ping_ms: sameRun ? latency + 3 : null,
   };
-  if (result.score === 6) {
-    previewNetwork.preferred_strategy = id;
-    previewNetwork.verified_at = epoch();
-  }
-  if (sameRun) {
-    previewNetwork.preferred_strategies = {
-      ...previewNetwork.preferred_strategies, youtube: id,
-      ...(discordOk ? { discord: id, all: id } : {}),
-    };
-  }
   return result;
 }
 
@@ -189,6 +179,16 @@ mockIPC(async (command, payload) => {
           active_transport: null, binary_path: null, last_engine_error: null, total_logs_buffered: logs.length } };
     case 'get_autostart_status': return { enabled: autostart, requires_confirmation: false, launcher_available: true };
     case 'set_autostart_status': return autostart = Boolean(args?.enable);
+    case 'finalist_diagnostics': return {gateway_ms:45,udp_received:5,video_attempted:false,video_mbps:null};
+    case 'compatible_duos': return [];
+    case 'remember_network_selection': {
+      const goal=String(args?.goal);
+      previewNetwork.preferred_strategies={...previewNetwork.preferred_strategies,
+        [goal]:String(args?.stable),['fast_'+goal]:String(args?.fast)};
+      if(goal==='all')previewNetwork.preferred_strategy=String(args?.stable);
+      previewNetwork.verified_at=epoch();
+      return null;
+    }
     case 'probe_strategy_screen':
     case 'probe_strategy': {
       verifyExpected(args?.expected as EngineSnapshot);

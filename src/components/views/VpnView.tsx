@@ -1,3 +1,4 @@
+import { useNetwork } from '../../utils/network';
 import { loadOptions, VpnOptions } from "./VpnOptions";
 import { TrafficSummary } from "../ConnectionCenter";
 import { useCallback, useEffect, useState, useRef } from "react";
@@ -52,26 +53,50 @@ export default function VpnView() {
   };
   const {domains,processes}=net;
   const tun=net.engine!=="proxy";
+  const networkId=useNetwork()?.id;
+  const [autoScan,setAutoScan]=useState(false);
   const [ping, setPing] = useState<Record<number, string>>({});
   const [options,setOptions]=useState(loadOptions);
   const [errors,setErrors]=useState<Record<number,string>>({});
+  useEffect(()=>{
+    generation.current++;setTesting(false);setPing({});setErrors({});
+  },[networkId,options.probe.kind,options.probe.url,options.probe.mode,options.probe.timeout,status?.active]);
   const measure=async(id:number,token=generation.current,auto=false)=>{
     setPing(old=>({...old,[id]:"…"}));
-    let result="—", reason="";
-    try {result=await invoke<number>("vpn_ping",{id,probe:auto?{...options.probe,kind:"GET"}:options.probe})+" ms";}
+    let result="—", reason="", value=Infinity;
+    try {
+      const ms=await invoke<number>("vpn_ping",{id,probe:auto?{...options.probe,kind:"GET",mode:"default"}:options.probe});
+      if(!Number.isFinite(ms)||ms<0)throw Error('Invalid latency');
+      value=ms;
+      result=ms===0?"<1 ms":ms+" ms";
+    }
     catch(e){reason=String(e);}
     if(token!==generation.current)return Infinity;
     setErrors(old=>({...old,[id]:reason}));
-    setPing(old=>({...old,[id]:result}));return parseFloat(result);
+    setPing(old=>({...old,[id]:result}));return value;
   };
   const scan=async(auto:boolean,one?:number)=>{
+    setAutoScan(auto);
     if(auto){setPing({});setErrors({});}
     const token=++generation.current;setTesting(true);setError("");
     const queue=one==null?visible.filter(({p})=>!auto||p.kind!=="MTProto").map(({id})=>id):[one];
     let best=-1,min=Infinity;
-    try{await Promise.all(Array.from({length:options.probe.count},async()=>{while(queue.length&&generation.current===token){const id=queue.shift()!;const ms=await measure(id,token,auto);if(ms<min){min=ms;best=id;}}}));
-      if(auto&&token===generation.current){if(best<0)setError("Нет доступных серверов · GET");else {setPing({});await run(()=>connect(best));}}
-    }finally{if(token===generation.current)setTesting(false);}
+    const candidates:{id:number;ms:number}[]=[];
+    try{await Promise.all(Array.from({length:options.probe.count},async()=>{while(queue.length&&generation.current===token){const id=queue.shift()!;const ms=await measure(id,token,auto);if(Number.isFinite(ms))candidates.push({id,ms});}}));
+      if(auto&&token===generation.current){
+        for(const candidate of candidates.sort((a,b)=>a.ms-b.ms).slice(0,3)){
+          const times=[candidate.ms];
+          for(let i=0;i<2&&token===generation.current;i++)times.push(await measure(candidate.id,token,true));
+          const median=times.sort((a,b)=>a-b)[1];
+          if(median<min){min=median;best=candidate.id}
+        }
+      }
+      if(auto&&token===generation.current){
+        setPing({});setErrors({});
+        if(best<0)setError("Нет доступных серверов · GET");
+        else await run(()=>connect(best));
+      }
+    }finally{if(token===generation.current){setTesting(false);setAutoScan(false)}}
   };
   const cancel=()=>{generation.current++;setTesting(false);setPing({});setErrors({});};
   const fingerprint=useRef("");
@@ -95,7 +120,7 @@ export default function VpnView() {
     try { await fn(); } catch (e) { setError(String(e)); }
     finally { await refresh(); setBusy(false); }
   };
-  const latency=(id:number)=>Number.isFinite(parseFloat(ping[id]))?parseFloat(ping[id]):Infinity;
+  const latency=(id:number)=>ping[id]==="<1 ms"?0:Number.isFinite(parseFloat(ping[id]))?parseFloat(ping[id]):Infinity;
   const active = status?.active != null;
   const http = text.trim().startsWith("http://");
   const warning = {ru:"HTTP передаёт адрес подписки и ключи без шифрования. Загрузить напрямую?",en:"HTTP transfers the subscription URL and keys without encryption. Download directly?",uk:"HTTP передає адресу підписки та ключі без шифрування. Завантажити напряму?"}[language];
@@ -181,7 +206,7 @@ export default function VpnView() {
         {error&&<div className="warp-err">{error}</div>}
         <NetworkFields net={net} update={update} locked={active||busy}/>
       <VpnOptions value={options} active={active} busy={busy||testing} fail={setError} change={next=>{
-        if(next.probe!==options.probe){setPing({});setErrors({});}
+        if(next.probe!==options.probe)cancel();
         setOptions(next);
         localStorage.setItem("vpn.options.v1",JSON.stringify(next));
       }}/>
@@ -210,7 +235,7 @@ export default function VpnView() {
       {visible.sort((a,b)=>list==='recent'?recent.indexOf(a.p.uid)-recent.indexOf(b.p.uid):net.sort==="name"?a.p.name.localeCompare(b.p.name):net.sort==="ping"?latency(a.id)-latency(b.id):a.id-b.id).map(({p,id}) => <div key={id} className="vpn-row">
         <strong><button aria-pressed={stars.includes(p.uid)} aria-label={tr('Избранное','Обране','Favourite')+' '+p.name} className="text-lg cursor-pointer mr-2"
           onClick={()=>saveIds('stars',stars.includes(p.uid)?stars.filter(k=>k!==p.uid):[p.uid,...stars])}>{stars.includes(p.uid)?'★':'☆'}</button>{p.kind}</strong><span title={p.name}>{p.group?.name&&p.group.name+" · "}{p.name}</span>
-        <button className="t-btn t-btn-ghost" title={errors[id]} disabled={busy||testing} onClick={()=>scan(false,id)}>{options.probe.kind} {ping[id] ?? "↻"}</button>
+        <button className="t-btn t-btn-ghost" title={errors[id]} disabled={busy||testing} onClick={()=>scan(false,id)}>{testing&&autoScan?"GET":options.probe.kind} {ping[id] ?? "↻"}</button>
         {p.kind === "MTProto" ? <button className="t-btn t-btn-primary" disabled={busy} onClick={() => run(() => invoke("vpn_telegram", { id }))}>Telegram ↗</button> :
         <button className="t-btn t-btn-primary" disabled={busy || (!active&&(testing||incompatible)) || (active && status?.active !== id)} onClick={() => run(() =>
           active ? stop() : connect(id)

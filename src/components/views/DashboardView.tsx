@@ -367,7 +367,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
                   try { localStorage.setItem('dashboard.sky',key); } catch { /* optional */ }
                 }}>{sky===key && <Check size={12}/>}</button>)}
             </div>
-            <AutoTuneGoalSelect value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning || isTransitioning} />
+            <AutoTuneGoalSelect onStart={onStartStrategy} value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning || isTransitioning} />
             {previous && <button type="button" className="basis-full text-left text-xs text-accent hover:underline"
               disabled={isAutoTuning || isTransitioning} onClick={() => onStartStrategy(previous.id)}>
               ↶ {copy('Вернуть стратегию','Повернути стратегію','Restore strategy')} · {previous.name}

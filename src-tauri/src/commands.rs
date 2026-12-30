@@ -1118,6 +1118,21 @@ pub(crate) async fn live_probe_status(backend: &crate::svc_client::SupervisorBac
     }
 }
 
+#[tauri::command]
+pub async fn finalist_diagnostics(
+    strategy_id: String, pid: u32, with_video: bool, network_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<crate::engine::final_checks::Checks, String> {
+    let _guard = state.strategy_probe_lock.try_lock().map_err(|_| "PROBE_BUSY")?;
+    let net = crate::network::begin(network_id).await?;
+    let backend = state.backend.read().clone();
+    probe_engine_state(&backend, &strategy_id, pid).await?;
+    let checks = crate::engine::final_checks::check(with_video).await;
+    probe_engine_state(&backend, &strategy_id, pid).await?;
+    crate::network::finish(net, None).await?;
+    Ok(checks)
+}
+
 fn matching_pid(status: &SupervisorStatus, id: &str) -> Result<u32, String> {
     if status.state == SupervisorState::Running && !status.active_custom_args
         && status.active_strategy.as_deref() == Some(id) {

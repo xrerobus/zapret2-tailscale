@@ -115,7 +115,7 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <AutoTuneGoalSelect value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning} />
+              <AutoTuneGoalSelect onStart={onSelectAndStartStrategy} value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning} />
               <button
                 type="button"
                 onClick={startAutoTune}
@@ -161,7 +161,7 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <AutoTuneGoalSelect value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning} />
+            <AutoTuneGoalSelect onStart={onSelectAndStartStrategy} value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning} />
             <button
               type="button"
               onClick={startAutoTune}
@@ -195,7 +195,7 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
               <input
                 type="text"
                 value={customTarget}
-                onChange={(e) => setCustomTarget(e.target.value)}
+                disabled={isPingingCustom} onChange={(e) => {setCustomMetric(null);setCustomTarget(e.target.value)}}
                 placeholder={t.diagnostics.customPingPlaceholder}
                 className="h-8 w-full rounded-control border border-line bg-cardin pl-8 pr-3 text-xs text-ink2 placeholder-ink5 focus:border-accent-line focus:outline-none"
               />
@@ -223,7 +223,7 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] border-t border-raise/80 pt-2">
                 <div>
-                  <span className="text-ink4 block">{t.diagnostics.latency}</span>
+                  <span className="text-ink4 block">HTTPS · {t.diagnostics.latency}</span>
                   <span className="font-mono font-medium text-accent-soft">
                     {customMetric.latency_ms != null ? `${customMetric.latency_ms} ${t.diagnostics.ms}` : "—"}
                   </span>
@@ -231,7 +231,7 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
                 <div>
                   <span className="text-ink4 block">{t.diagnostics.dnsLatency}</span>
                   <span className="font-mono font-medium text-ink3">
-                    {customMetric.dns_ms != null ? `${customMetric.dns_ms} ${t.diagnostics.ms}` : "—"}
+                    {customMetric.dns_ms != null ? `${customMetric.dns_ms || "<1"} ${t.diagnostics.ms}` : "—"}
                   </span>
                 </div>
                 <div>

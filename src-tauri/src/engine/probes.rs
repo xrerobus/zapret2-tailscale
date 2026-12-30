@@ -67,6 +67,7 @@ pub struct BodySample {
 
 #[derive(Clone, Copy)]
 enum ResponseCheck {
+    Resolved(Option<u64>),
     Headers,
     NoContent,
     Gateway,
@@ -520,7 +521,9 @@ impl DiagnosticsService {
 
         // 1. DNS Resolution Phase
         let dns_start = Instant::now();
-        let dns_time_ms = if host.parse::<std::net::IpAddr>().is_ok() {
+        let dns_time_ms = if let ResponseCheck::Resolved(time) = &check {
+            *time
+        } else if host.parse::<std::net::IpAddr>().is_ok() {
             None
         } else {
             let resolved = timeout(Duration::from_secs(2), lookup_host((host, port))).await;
@@ -769,7 +772,7 @@ impl DiagnosticsService {
     ///
     /// SECURITY (M-6): this is reachable via IPC, so it must not become a blind
     /// SSRF oracle running with admin rights: HTTPS only, no private/loopback/
-    /// link-local targets (including a DNS-rebinding check), max 2 redirects.
+    /// link-local targets. Pin validated DNS answers and never follow redirects.
     pub async fn probe_custom(&self, target_input: &str) -> ProbeMetric {
         let clean = target_input.trim();
         let now_epoch = SystemTime::now()
@@ -798,14 +801,15 @@ impl DiagnosticsService {
         let url_str = if clean.starts_with("https://") {
             clean.to_string()
         } else {
-            let hostport = clean.split('/').next().unwrap_or(clean);
-            format!("https://{}", hostport)
+            format!("https://{clean}")
         };
         let parsed = match reqwest::Url::parse(&url_str) {
-            Ok(u) if u.scheme() == "https" => u,
+            Ok(u) if u.scheme() == "https" && u.username().is_empty() && u.password().is_none() => u,
             _ => return blocked("Некорректный URL — разрешён только HTTPS"),
         };
-        let host = parsed.host_str().unwrap_or_default().to_string();
+        let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+        let mut validated = Vec::new();
+        let dns_start = Instant::now();
         if host.is_empty() {
             return blocked("Не указан хост цели");
         }
@@ -836,14 +840,13 @@ impl DiagnosticsService {
             .await
             {
                 Ok(Ok(addrs)) => {
-                    let mut any = false;
                     for a in addrs {
-                        any = true;
+                        validated.push(a);
                         if !is_public_ip(&a.ip()) {
                             return blocked("Хост резолвится в приватный IP — проба запрещена");
                         }
                     }
-                    if !any {
+                    if validated.is_empty() {
                         return blocked("Хост не резолвится в IP-адреса");
                     }
                 }
@@ -851,8 +854,15 @@ impl DiagnosticsService {
             }
         }
 
-        self.measure_endpoint_with(&self.untrusted_client(), &host, &host, port, &url_str, ResponseCheck::Headers)
-            .await
+        // One DNS phase and a fresh connection per user request. A cached
+        // connection would compare warm HTTP/2 with a cold TCP/TLS handshake.
+        let dns = (!validated.is_empty()).then(|| dns_start.elapsed().as_millis() as u64);
+        let mut builder = Self::client_builder().redirect(reqwest::redirect::Policy::none());
+        if !validated.is_empty() {
+            builder = builder.resolve_to_addrs(&host, &validated);
+        }
+        let Ok(client) = builder.build() else { return blocked("Не удалось создать HTTPS-клиент"); };
+        self.measure_endpoint_with(&client, &host, &host, port, &url_str, ResponseCheck::Resolved(dns)).await
     }
 
     /// Only visible views request these reports. Coalesce tab switches and

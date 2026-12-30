@@ -19,17 +19,17 @@
 }
 .season-art { position:absolute; inset:0; pointer-events:none; overflow:hidden; color:rgb(var(--season)) }
 .season-backdrop {
-  position:fixed; z-index:65; opacity:.34;
+  position:fixed; z-index:65; opacity:calc(.34 * var(--season-factor,1));
   background:radial-gradient(ellipse at 92% 0%,rgb(var(--season) / .23),transparent 54%);
   mask-image:linear-gradient(90deg,#000 0%,#0007 18%,#0004 48%,#0007 85%,#000 100%);
 }
 .season-backdrop i { scale:1.2 }
-dialog > .season-backdrop { position:absolute; opacity:.2 }
+dialog > .season-backdrop { position:absolute; opacity:calc(.2 * var(--season-factor,1)) }
 .theme-options .season-landscape { inset:0; opacity:.85; mask-image:none }
 .theme-options .season-landscape i:nth-child(n+10) { display:none }
 .theme-options .season-landscape i { animation:none!important; scale:.7 }
 .season-landscape {
-  left:32%; bottom:var(--water); opacity:.78;
+  left:32%; bottom:var(--water); opacity:calc(.78 * var(--season-factor,1));
   mask-image:linear-gradient(90deg,transparent,#000 38%);
 }
 .season-art i { position:absolute; display:block }
@@ -44,3 +44,8 @@ dialog > .season-backdrop { position:absolute; opacity:.2 }
 @keyframes season-float { from { transform:translate(-14px,-3vh) rotate(-18deg) } to { transform:translate(24px,11vh) rotate(60deg) } }
 @keyframes season-drift { from { transform:translate(-9px,-15px) rotate(-18deg) } to { transform:translate(12px,24px) rotate(44deg) } }
 @keyframes season-glow { from { transform:translateY(12px); opacity:.16 } to { transform:translateY(-13px); opacity:.96 } }
+.density-compact .t-card { padding: .75rem; }
+.density-compact .t-btn { padding-block: .35rem; min-height: 30px; }
+.density-compact main :is(.gap-5,.gap-6,.gap-4) { gap:.65rem; }
+.density-compact main :is(.p-5,.p-6) { padding:.85rem; }
+.density-compact .t-section-title { margin-bottom:.4rem; }

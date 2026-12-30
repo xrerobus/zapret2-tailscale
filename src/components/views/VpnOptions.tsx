@@ -69,6 +69,7 @@ export function VpnOptions({value,change,active,busy,fail}:{
       <summary>{t("Тип пинга","Тип пінгу","Ping type")} · {probe.kind}</summary>
       <fieldset disabled={busy}>
         <div className="warp-actions">{["GET","HEAD","TCP","ICMP"].map(kind=><label key={kind}><input type="radio" name="vpn-ping" checked={probe.kind===kind} onChange={()=>update({kind})}/>{["GET","HEAD"].includes(kind)?"via Proxy ":""}{kind}</label>)}</div>
+        <p className="text-xs text-ink3">{t("TCP и ICMP — три попытки до сервера без учёта DNS, нужны два ответа. GET и HEAD измеряют ответ через прокси. Автовыбор перепроверяет тройку лидеров по медиане GET.","TCP та ICMP — три спроби без DNS, потрібно дві відповіді. Автовибір перевіряє трійку за медіаною GET.","TCP and ICMP use three attempts without DNS and require two replies. Auto selection checks the top three by median GET through the proxy.")}</p>
         {["GET","HEAD"].includes(probe.kind)&&<>
           <label>via Proxy<select className="t-input" value={probe.mode} onChange={e=>update({mode:e.target.value})}>{["default","double","keepalive"].map(m=><option key={m}>{m}</option>)}</select></label>
           <small className="warp-note">{t("default — один запрос. double и keepalive — лучший из двух, с новым соединением или повторным использованием соответственно.","default — один запит. double і keepalive — кращий з двох, з новим або повторним з’єднанням.","default sends one request. double and keepalive take the faster of two with fresh or reusable connections.")}</small>
