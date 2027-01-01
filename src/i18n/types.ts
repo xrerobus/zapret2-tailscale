@@ -303,6 +303,7 @@ export interface Translations {
     autoTuneApplyBest: string;
     autoTuneBusy: string;
     autoTuneCustom: string;
+    autoTuneInterrupted: string;
     autoTuneRestoreFailed: string;
   };
   classifier: {
@@ -619,6 +620,7 @@ export interface Translations {
     selectTeam: string;
     teamLogin: string;
     teamLoginHint: string;
+    teamLoginUrl: string;
     teamToken: string;
     teamRegister: string;
     teamConsent: string;

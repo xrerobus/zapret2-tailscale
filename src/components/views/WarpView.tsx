@@ -272,9 +272,14 @@ export const WarpView: React.FC = () => {
         </div>
         {status?.team && !status.registered && (
           <>
+            <p className="warp-note">{w.teamLoginHint}</p>
             <button type="button" className="t-btn t-btn-primary" disabled={accountDisabled || !status.binary_present}
               onClick={signIn}>{w.teamLogin}</button>
-            <p className="warp-note">{w.teamLoginHint}</p>
+            <label className="warp-account-field">
+              {w.teamLoginUrl}
+              <input className="t-input" type="text" readOnly spellCheck={false}
+                value={`https://${status.team}.cloudflareaccess.com/warp`} onFocus={e => e.currentTarget.select()} />
+            </label>
             <label className="warp-account-field">
               {w.teamToken}
               <input ref={tokenInput} className="t-input" type="password" autoComplete="off" spellCheck={false}

@@ -49,8 +49,11 @@ function fixture({ outcomes = {}, installed = ['a', 'current', 'b'], onProbe, on
       probes.push(id);
       await onProbe?.(id, {
         cancel: () => { cancelled = true; },
+        crash: () => { state = { ...state, state: 'error', pid: null, active_strategy: null }; },
+        stop: () => { state = { ...state, engine_revision: state.engine_revision + 1, state: 'stopped', pid: null, active_strategy: null }; },
         intervene: () => { state.engine_revision++; state.active_strategy = 'manual'; },
       });
+      if (state.state === 'error') return { strategy_id: id, strategy_name: id, engine_pid: null, engine_running: false, error: 'probe_exit: 0xc0000142', youtube_status: 'blocked', discord_status: 'blocked', voice_status: 'blocked', score: 0, average_ping_ms: null };
       const statuses = outcomes[id] ?? ['degraded', 'degraded', 'operational'];
       if (statuses === null) return null;
       const points = status => status === 'operational' ? 2 : status === 'degraded' ? 1 : 0;
@@ -114,6 +117,30 @@ await check('partial scores still explore all installed candidates', async () =>
   assert.deepEqual(f.probes, ['current', 'a', 'b']);
   assert.equal(result.results.length, 3);
   assert.equal(result.restore.state, 'restored');
+});
+
+await check('crashed candidate is skipped and original preset restored', async () => {
+  const f = fixture({ onProbe: (id,c) => { if (id === 'a') c.crash(); }, outcomes: { b: ['operational','operational','operational'] } });
+  const result = await f.run();
+  assert.deepEqual(f.probes, ['current','a','b']);
+  assert.deepEqual(f.starts, ['current']);
+  assert.equal(result.restore.state, 'restored');
+  assert.equal(f.api.pickWinner(result.results).strategy_id, 'b');
+});
+
+await check('last candidate crash still restores original preset', async () => {
+  const f = fixture({ onProbe: (id,c) => { if (id === 'b') c.crash(); } });
+  const result = await f.run();
+  assert.deepEqual(f.starts, ['current']);
+  assert.equal(result.restore.state, 'restored');
+  assert.equal(f.snapshot().active_strategy, 'current');
+});
+
+await check('manual stop during crash is never undone', async () => {
+  const f = fixture({ onProbe: (id,c) => { if (id === 'a') { c.crash(); c.stop(); } } });
+  assert.equal(await f.run(), null);
+  assert.deepEqual(f.starts, []);
+  assert.equal(f.snapshot().state, 'stopped');
 });
 
 await check('manual intervention wins over restoration and the candidate score', async () => {
@@ -313,7 +340,8 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
   let runMode='full';
   const recent=['kinlay0-exp1','flowseal-alt'];
   const outcomes = {'kinlay0-exp1':['operational','operational','operational']};
-  const model = fixture({installed, outcomes});
+  let crashId=null;
+  const model = fixture({installed, outcomes, onProbe:(id,c)=>{if(id===crashId)c.crash();}});
   const diagnostics=[];
   const ratings={};
   let mix=false;
@@ -391,6 +419,13 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
     assert.equal(model.snapshot().active_strategy,'current');
     assert.equal(model.api.isProbeCycleRunning(),false);
   }
+  crashId='prism-ws';
+  await again('full');
+  assert(model.probes.includes(crashId));
+  assert(model.probes.indexOf(crashId)<model.probes.lastIndexOf('kinlay0-exp1'));
+  assert.equal(saved[0].stable,'kinlay0-exp1');
+  assert.equal(model.snapshot().active_strategy,'current');
+  crashId=null;
   await again('compare');
   assert.equal(saved.length,0);
   assert.equal(model.probes.length,14);

@@ -429,8 +429,11 @@ export function useAutoTune({
 }: UseAutoTuneOptions): UseAutoTuneResult {
   const { t, language } = useI18n();
   const duoLabel = ({ru:'Комбинация',uk:'Комбінація',en:'Combination'})[language];
+  const [autoTuneIssue, setAutoTuneIssue] = useState<string | null>(null);
+  const [autoTuneInterrupted, setAutoTuneInterrupted] = useState(false);
   const reportError = useCallback(
     (message: string | null) => {
+      setAutoTuneIssue(message);
       onError?.(message);
     },
     [onError]
@@ -580,6 +583,7 @@ export function useAutoTune({
     }
 
     setIsAutoTuning(true);
+    setAutoTuneInterrupted(false);
     setRunGoal(goal);
     setProbeResults(null);
     setBaseline(undefined);
@@ -858,9 +862,9 @@ export function useAutoTune({
             if (restored.state !== 'restored') aborted = true;
           } else {
             const current = await liveStatus();
-            if (runningPreset(current) && sameRun(current, owned)) {
-              await invoke('stop_supervisor', { expected: current });
-            } else if (!ownsEngine(current, owned)) aborted = true;
+            if (ownsEngine(current, owned)) {
+              if (current.state !== 'stopped') await invoke('stop_supervisor', { expected: current });
+            } else aborted = true;
           }
         } catch (err) {
           aborted = true;
@@ -886,8 +890,13 @@ export function useAutoTune({
         }
       }
       // Interrupted runs are not evidence of blocking or a valid winner.
-      if (aborted || autoTuneCancelRef.current) setIsAutoTuneModalOpen(false);
-      else {
+      if (autoTuneCancelRef.current) setIsAutoTuneModalOpen(false);
+      else if (aborted) {
+        // Keep the reason visible; partial results must never be selectable.
+        setAutoTuneInterrupted(true);
+        setProbeResults([]);
+        setScreenResults(null);
+      } else {
         // The results panel is hidden during the run. Publish once after
         // restoration, retaining first-round errors if nobody qualified.
         const hasFinalists=results.some(r=>r.finalist);
@@ -985,6 +994,14 @@ export function useAutoTune({
                 >
                   {t.diagnostics.autoTuneCancel}
                 </button>
+              </div>
+            ) : autoTuneInterrupted ? (
+              <div className="mt-4 space-y-3">
+                <p role="alert" className="text-xs text-rose-300">{autoTuneIssue ?? t.diagnostics.autoTuneInterrupted}</p>
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={rerun} className="t-btn t-btn-ghost"><RotateCw size={14} />{t.classifier.sniRerunBtn}</button>
+                  <button type="button" onClick={() => setIsAutoTuneModalOpen(false)} className="t-btn t-btn-ghost">{t.speedtest.closeBtn}</button>
+                </div>
               </div>
             ) : (
               <>

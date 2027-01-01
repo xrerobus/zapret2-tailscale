@@ -396,6 +396,12 @@ enum StartMode {
 }
 
 impl StartMode {
+    // A probe that loses its process has failed. Keep its failure distinct
+    // from an explicit stop (which cancels the caller's ownership).
+    fn unexpected_exit_state(self) -> SupervisorState {
+        if self == Self::Probe { SupervisorState::Error } else { SupervisorState::Stopped }
+    }
+
     fn can_reuse(self, active: Option<&str>, requested: &str, custom: bool) -> bool {
         // Explicit reuse is handled by confirmation_pid before start_probe.
         // Consecutive independent trials must not share an engine process.
@@ -1641,7 +1647,9 @@ impl Supervisor {
             if let Some(status) = exited_status {
                 {
                     let mut state = supervisor_clone.state.write();
-                    if *state == SupervisorState::Running || *state == SupervisorState::Stopping {
+                    if *state == SupervisorState::Running {
+                        *state = mode.unexpected_exit_state();
+                    } else if *state == SupervisorState::Stopping {
                         *state = SupervisorState::Stopped;
                     }
                     *supervisor_clone.active_pid.write() = None;
@@ -1696,6 +1704,9 @@ impl Supervisor {
                 }
                 let superseded =
                     *supervisor_clone.generation.read() != generation_before;
+                if mode == StartMode::Probe && !superseded {
+                    *supervisor_clone.last_engine_error.write() = Some(format!("probe_exit: {status}"));
+                }
                 let mut recovery_requested = false;
                 // Only present repair for the two conditions the repair command supports.
                 if windivert_signature
@@ -1733,6 +1744,11 @@ impl Supervisor {
                             "error",
                             "WinDivert filter open failed (exit code 10): the driver registration is blocked (FWP_E_IN_USE), likely by a running game's anti-cheat.",
                         );
+                    } else if mode == StartMode::Probe {
+                        // A failed measurement is not a request for a global
+                        // driver recovery restart. Its owner can try the next
+                        // candidate or restore the original preset.
+                        *supervisor_clone.last_engine_error.write() = Some("windivert_open_failed".to_string());
                     } else if !supervisor_clone
                         .windivert_recovery_done
                         .swap(true, Ordering::SeqCst)
@@ -1786,7 +1802,8 @@ impl Supervisor {
                 // A superseded death must not emit Stopped over a fresh
                 // Starting/Running: the new start emits its own events.
                 if !superseded {
-                    supervisor_clone.emit_state_change(SupervisorState::Stopped);
+                    let final_state = *supervisor_clone.state.read();
+                    supervisor_clone.emit_state_change(final_state);
                 }
             }
         });
@@ -3823,6 +3840,14 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_probe_is_not_a_manual_stop() {
+        assert_eq!(StartMode::Probe.unexpected_exit_state(), SupervisorState::Error);
+        for mode in [StartMode::User, StartMode::Recovery, StartMode::Guard] {
+            assert_eq!(mode.unexpected_exit_state(), SupervisorState::Stopped);
+        }
+    }
 
     #[test]
     fn independent_probes_never_reuse_the_active_engine() {

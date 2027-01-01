@@ -1092,6 +1092,9 @@ async fn start_engine_for_probe(
             probe_engine_state(&backend, strategy_id, pid).await?;
             return Ok((backend, pid));
         }
+        if status.state == SupervisorState::Error {
+            return matching_pid(&status, strategy_id).map(|pid| (backend.clone(), pid));
+        }
         if status.state != SupervisorState::Starting { break; }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
@@ -1180,6 +1183,11 @@ fn matching_pid(status: &SupervisorStatus, id: &str) -> Result<u32, String> {
     if status.state == SupervisorState::Running && !status.active_custom_args
         && status.active_strategy.as_deref() == Some(id) {
         if let Some(pid) = status.pid { return Ok(pid); }
+    }
+    if status.state == SupervisorState::Error {
+        if let Some(detail) = status.last_engine_error.as_deref().and_then(|e| e.strip_prefix("probe_exit: ")) {
+            return Err(format!("Движок завершился во время проверки: {detail}"));
+        }
     }
     Err("Движок остановлен или выбрана другая стратегия".into())
 }

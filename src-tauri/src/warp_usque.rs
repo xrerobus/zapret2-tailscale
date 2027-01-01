@@ -146,6 +146,12 @@ fn team_token(input: &str, team: &str) -> Result<String, String> {
     }
     let token = if raw.starts_with("com.cloudflare.warp://") {
         let uri = url::Url::parse(raw).map_err(|_| invalid())?;
+        let full_host = format!("{team}.cloudflareaccess.com");
+        if !uri.host_str().is_some_and(|host| host.eq_ignore_ascii_case(team) || host.eq_ignore_ascii_case(&full_host))
+            || uri.path() != "/auth" || uri.port().is_some() || !uri.username().is_empty()
+            || uri.password().is_some() || uri.fragment().is_some() {
+            return Err(invalid());
+        }
         let mut tokens = uri.query_pairs().filter(|(k, _)| k == "token");
         let value = tokens.next().ok_or_else(invalid)?.1.into_owned();
         if tokens.next().is_some() {
@@ -1363,6 +1369,16 @@ mod tests {
             .unwrap(),
             token
         );
+        assert_eq!(team_token(&format!("com.cloudflare.warp://team-1.cloudflareaccess.com/auth?token={token}"), "team-1").unwrap(), token);
+        for callback in [
+            format!("com.cloudflare.warp://team-2.cloudflareaccess.com/auth?token={token}"),
+            format!("com.cloudflare.warp://team-1.cloudflareaccess.com/other?token={token}"),
+            format!("com.cloudflare.warp://wrong@team-1.cloudflareaccess.com/auth?token={token}"),
+            format!("com.cloudflare.warp://team-1.cloudflareaccess.com:123/auth?token={token}"),
+        ] {
+            let error = team_token(&callback, "team-1").unwrap_err();
+            assert!(!error.contains(&token));
+        }
         assert!(team_token(&token, "team-2").is_err());
         let expired = jwt(r#"{"exp":1}"#);
         assert!(team_token(&expired, "team-1").is_err());
