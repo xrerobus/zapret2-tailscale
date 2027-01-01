@@ -138,6 +138,8 @@
   width: 100px;
 }
 
+.warp-account-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; min-width: 180px; }
+.warp-account-field .t-input { width: 100%; }
 .warp-actions {
   display: flex;
   gap: 10px;

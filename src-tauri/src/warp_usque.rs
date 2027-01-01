@@ -21,6 +21,8 @@ pub enum WarpMode {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct WarpPrefs {
+    #[serde(default)]
+    team: Option<String>,
     #[serde(default = "default_mode")]
     mode: WarpMode,
     #[serde(default = "default_socks_port")]
@@ -42,6 +44,7 @@ fn default_http_port() -> u16 {
 impl Default for WarpPrefs {
     fn default() -> Self {
         Self {
+            team: None,
             mode: default_mode(),
             socks_port: default_socks_port(),
             http_port: default_http_port(),
@@ -67,6 +70,8 @@ pub struct WarpStatusView {
     pub state: String,
     pub mode: WarpMode,
     pub registered: bool,
+    pub team: Option<String>,
+    pub personal_registered: bool,
     pub binary_present: bool,
     pub core_present: bool,
     pub pid: Option<u32>,
@@ -94,6 +99,105 @@ pub fn warp_dir() -> PathBuf {
     let dir = data_root().join("warp");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+// Accept only a bare team label, not a URL or filesystem path.
+fn valid_team(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn account_path(root: &Path, team: Option<&str>, pending: bool) -> PathBuf {
+    let kind = if pending { "pending" } else { "config" };
+    match team {
+        Some(team) => root.join(format!("{kind}-zt-{team}.json")),
+        None => root.join(format!("{kind}.json")),
+    }
+}
+
+fn read_registered(path: &Path, zero_trust: bool) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| valid_account_config(&v, zero_trust))
+}
+
+fn valid_account_config(v: &serde_json::Value, zero_trust: bool) -> bool {
+    valid_warp_config(v)
+        && (!zero_trust
+            || (v["access_token"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+                && v["id"].as_str().is_some_and(|s| !s.trim().is_empty())))
+}
+
+// Validate input shape locally. Cloudflare verifies the token signature.
+fn team_token(input: &str, team: &str) -> Result<String, String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let raw = input.trim();
+    let invalid = || "Invalid or expired Zero Trust token. Open the team login again.".to_owned();
+    if !valid_team(team) || raw.len() > 16384 {
+        return Err(invalid());
+    }
+    let token = if raw.starts_with("com.cloudflare.warp://") {
+        let uri = url::Url::parse(raw).map_err(|_| invalid())?;
+        let mut tokens = uri.query_pairs().filter(|(k, _)| k == "token");
+        let value = tokens.next().ok_or_else(invalid)?.1.into_owned();
+        if tokens.next().is_some() {
+            return Err(invalid());
+        }
+        value
+    } else {
+        raw.to_owned()
+    };
+    let parts: Vec<_> = token.split('.').collect();
+    if parts.len() != 3
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
+        return Err(invalid());
+    }
+    let header: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+    if header["alg"]
+        .as_str()
+        .is_none_or(|a| a.is_empty() || a.eq_ignore_ascii_case("none"))
+    {
+        return Err(invalid());
+    }
+    let claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+    if !claims.is_object() {
+        return Err(invalid());
+    }
+    if let Some(iss) = claims["iss"].as_str() {
+        if iss.contains(".cloudflareaccess.com")
+            && iss.trim_end_matches('/') != format!("https://{team}.cloudflareaccess.com")
+        {
+            return Err("Token belongs to a different Zero Trust organization".into());
+        }
+    }
+    if let Some(exp) = claims["exp"].as_u64() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_secs();
+        if exp <= now {
+            return Err(invalid());
+        }
+    }
+    Ok(token)
 }
 
 fn endpoint_v4(value: &serde_json::Value, transport: WarpTransport) -> Option<Ipv4Addr> {
@@ -192,6 +296,10 @@ impl WarpUsqueManager {
             .ok()
             .and_then(|s| serde_json::from_str::<WarpPrefs>(&s).ok())
             .unwrap_or_default();
+        // Never allow persisted input to select files outside the WARP directory.
+        if prefs.team.as_deref().is_some_and(|t| !valid_team(t)) {
+            prefs.team = None;
+        }
         // Recover invalid persisted ports individually, preserving the selected mode.
         if prefs.socks_port < 1024 {
             prefs.socks_port = default_socks_port();
@@ -223,13 +331,16 @@ impl WarpUsqueManager {
         if inner.session.is_some() {
             return Err("Отключите WARP".into());
         }
-        for name in ["config.json", "pending.json", "prefs.json", "prefs.tmp"] {
-            let path = warp_dir().join(name);
+        // Reset only the selected account. Other registrations stay untouched.
+        for path in [
+            account_path(&warp_dir(), inner.prefs.team.as_deref(), false),
+            account_path(&warp_dir(), inner.prefs.team.as_deref(), true),
+        ] {
             if path.exists() {
                 std::fs::remove_file(path).map_err(|e| e.to_string())?;
             }
         }
-        inner.prefs = WarpPrefs::default();
+        // Preserve the account selection and port settings.
         inner.warp = None;
         inner.verified_at = None;
         inner.transport = None;
@@ -261,17 +372,31 @@ impl WarpUsqueManager {
         }
     }
     fn config_path(&self) -> PathBuf {
-        warp_dir().join("config.json")
+        account_path(&warp_dir(), self.inner.lock().prefs.team.as_deref(), false)
     }
-
-    pub fn is_registered(&self) -> bool {
-        let path = self.config_path();
-        path.is_file()
-            && std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .map(|v| valid_warp_config(&v))
-                .unwrap_or(false)
+    fn select_account(&self, team: Option<String>) -> Result<(), String> {
+        let _op = self.op.try_lock().map_err(|_| "WARP is busy")?;
+        if team.as_deref().is_some_and(|t| !valid_team(t)) {
+            return Err("Enter a valid team name (a-z, 0-9, hyphen)".into());
+        }
+        let mut i = self.inner.lock();
+        if i.session.is_some() {
+            return Err("Stop WARP first".into());
+        }
+        let mut p = i.prefs.clone();
+        p.team = team;
+        let tmp = warp_dir().join("prefs.tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&p).map_err(|_| "WARP preferences error")?,
+        )
+        .and_then(|_| std::fs::rename(tmp, warp_dir().join("prefs.json")))
+        .map_err(|_| "Could not save WARP preferences")?;
+        i.prefs = p;
+        i.last_error = None;
+        i.warp = None;
+        i.verified_at = None;
+        Ok(())
     }
 
     pub fn mode(&self) -> WarpMode {
@@ -316,20 +441,28 @@ impl WarpUsqueManager {
         i.last_error = None;
         Ok(())
     }
-    async fn keys(&self, renew: bool) -> Result<String, String> {
+    async fn keys(&self, renew: bool, jwt: Option<(String, String)>) -> Result<String, String> {
         let _op = self.op.lock().await;
         if self.is_running() {
             return Err("Выключите WARP".into());
         }
         let exe = binary("usque/usque.exe").ok_or("Нет usque.exe")?;
-        let config = self.config_path();
-        if renew && !self.is_registered() {
+        let team = self.inner.lock().prefs.team.clone();
+        let config = account_path(&warp_dir(), team.as_deref(), false);
+        let token = match (renew, team.as_deref(), jwt) {
+            (true, _, None) | (false, None, None) => None,
+            (false, Some(team), Some((expected, jwt))) if expected == team => {
+                Some(team_token(&jwt, team)?)
+            }
+            _ => return Err("Select Zero Trust and sign in first".into()),
+        };
+        if renew && !read_registered(&config, team.is_some()) {
             return Err("Нет регистрации".into());
         }
         if !renew && config.exists() {
             return Err("config.json уже существует".into());
         }
-        let tmp = warp_dir().join("pending.json");
+        let tmp = account_path(&warp_dir(), team.as_deref(), true);
         // A byte-identical copy left before enrollment cannot contain new credentials.
         if renew
             && tmp.exists()
@@ -352,6 +485,10 @@ impl WarpUsqueManager {
         } else {
             ["register", "-a"]
         });
+        if let Some(token) = token {
+            c.arg("--jwt").arg(token);
+        }
+        // Child stdio is null and errors never include the arguments/token.
         let job = crate::platform::job_object::JobObject::create().map_err(|e| e.to_string())?;
         let result = async {
             let mut child = launch(&mut c, &job)?;
@@ -364,7 +501,7 @@ impl WarpUsqueManager {
             }
             let raw = std::fs::read(&tmp).map_err(|e| e.to_string())?;
             let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| "Ошибка JSON")?;
-            if !valid_warp_config(&v) {
+            if !valid_account_config(&v, team.is_some()) {
                 return Err("Неполный конфиг usque".into());
             }
             std::fs::rename(&tmp, &config).map_err(|e| e.to_string())?;
@@ -380,7 +517,7 @@ impl WarpUsqueManager {
             let contains_keys = std::fs::read(&tmp)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|v| valid_warp_config(&v));
+                .is_some_and(|v| valid_account_config(&v, team.is_some()));
             // Preserve a completed new config if remote success or rename is ambiguous.
             if unchanged || !contains_keys {
                 let _ = std::fs::remove_file(tmp);
@@ -393,7 +530,11 @@ impl WarpUsqueManager {
     fn view(&self, exit_node_active: bool) -> WarpStatusView {
         let mut inner = self.inner.lock();
         let running = inner.session.is_some();
-        let registered = self.is_registered();
+        let registered = read_registered(
+            &account_path(&warp_dir(), inner.prefs.team.as_deref(), false),
+            inner.prefs.team.is_some(),
+        );
+        let personal_registered = read_registered(&account_path(&warp_dir(), None, false), false);
         let binary_present = binary("usque/usque.exe").is_some();
         let core_present = core().is_some();
         if !running
@@ -429,6 +570,8 @@ impl WarpUsqueManager {
             state: state.to_string(),
             mode: inner.prefs.mode,
             registered,
+            team: inner.prefs.team.clone(),
+            personal_registered,
             binary_present,
             core_present,
             pid: inner
@@ -531,7 +674,7 @@ pub async fn warp_usque_register(
 ) -> Result<String, String> {
     let _guard = state.start_gate.read().await;
     crate::commands::ensure_not_exiting(&state)?;
-    state.warp_usque.keys(false).await
+    state.warp_usque.keys(false, None).await
 }
 
 #[tauri::command]
@@ -540,7 +683,65 @@ pub async fn warp_usque_enroll(
 ) -> Result<String, String> {
     let _guard = state.start_gate.read().await;
     crate::commands::ensure_not_exiting(&state)?;
-    state.warp_usque.keys(true).await
+    state.warp_usque.keys(true, None).await
+}
+
+#[tauri::command]
+pub async fn warp_usque_select_account(
+    state: tauri::State<'_, AppState>,
+    team: Option<String>,
+) -> Result<(), String> {
+    let _guard = state.start_gate.read().await;
+    ensure_not_exiting(&state)?;
+    state.warp_usque.select_account(team)
+}
+
+#[tauri::command]
+pub async fn warp_usque_team_login(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    team: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    ensure_not_exiting(&state)?;
+    if !valid_team(&team) {
+        return Err("Invalid Zero Trust team name".into());
+    }
+    if state.warp_usque.inner.lock().prefs.team.as_deref() != Some(team.as_str()) {
+        return Err("Select this organization first".into());
+    }
+    app.opener()
+        .open_url(
+            format!("https://{team}.cloudflareaccess.com/warp"),
+            None::<&str>,
+        )
+        .map_err(|_| "Could not open the Zero Trust login page".into())
+}
+
+#[tauri::command]
+pub async fn warp_usque_team_register(
+    state: tauri::State<'_, AppState>,
+    team: String,
+    jwt: String,
+) -> Result<String, String> {
+    let _guard = state.start_gate.read().await;
+    ensure_not_exiting(&state)?;
+    state.warp_usque.keys(false, Some((team, jwt))).await
+}
+
+#[tauri::command]
+pub async fn warp_usque_reset_account(
+    state: tauri::State<'_, AppState>,
+    team: String,
+) -> Result<(), String> {
+    let _guard = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
+    if !valid_team(&team)
+        || state.warp_usque.inner.lock().prefs.team.as_deref() != Some(team.as_str())
+    {
+        return Err("Select this organization first".into());
+    }
+    state.warp_usque.reset()
 }
 
 #[tauri::command]
@@ -579,7 +780,12 @@ fn proxy_url(mode: WarpMode, port: u16) -> String {
     )
 }
 
-fn usque_args(mode: WarpMode, transport: WarpTransport, port: u16) -> Vec<String> {
+fn usque_args(
+    mode: WarpMode,
+    transport: WarpTransport,
+    port: u16,
+    zero_trust: bool,
+) -> Vec<String> {
     let mut args = vec![
         if mode == WarpMode::Http {
             "http-proxy"
@@ -599,6 +805,9 @@ fn usque_args(mode: WarpMode, transport: WarpTransport, port: u16) -> Vec<String
     if transport == WarpTransport::Http2 {
         args.push("--http2".into());
     }
+    if zero_trust {
+        args.extend(["-s".into(), "zt-masque.cloudflareclient.com".into()]);
+    }
     args
 }
 
@@ -608,12 +817,13 @@ async fn start_proxy(
     mode: WarpMode,
     transport: WarpTransport,
     port: u16,
+    zero_trust: bool,
 ) -> Result<(), String> {
     let exe = binary("usque/usque.exe").ok_or("Нет bin/usque/usque.exe")?;
     let mut c = command(&exe);
     c.arg("-c")
         .arg(path)
-        .args(usque_args(mode, transport, port));
+        .args(usque_args(mode, transport, port, zero_trust));
     let mut child = launch(&mut c, &ss.job)?;
     wait_ready(&mut child, port).await?;
     ss.children.push(child);
@@ -746,7 +956,14 @@ async fn start_attempt(
         cancellable(
             w,
             request_id,
-            start_proxy(&mut ss, &path, prefs.mode, transport, port),
+            start_proxy(
+                &mut ss,
+                &path,
+                prefs.mode,
+                transport,
+                port,
+                prefs.team.is_some(),
+            ),
         )
         .await??;
         verify_warp(w, request_id, Some(&proxy_url(prefs.mode, port))).await?;
@@ -809,10 +1026,10 @@ async fn connect_warp(
     let raw = std::fs::read(w.config_path()).map_err(|_| "Проверьте регистрацию WARP")?;
     let value: serde_json::Value =
         serde_json::from_slice(&raw).map_err(|_| "Повреждён config.json WARP")?;
-    if !valid_warp_config(&value) {
+    let prefs = w.inner.lock().prefs.clone();
+    if !valid_account_config(&value, prefs.team.is_some()) {
         return Err("Неполный конфиг WARP; проверьте регистрацию".into());
     }
-    let prefs = w.inner.lock().prefs.clone();
     let tun = prefs.mode == WarpMode::Tun;
     if (tun && (state.vpn.active() || blocked(state).await)) || state.vpn.tun() {
         return Err("Конфликт VPN или Exit Node".into());
@@ -985,6 +1202,12 @@ mod tests {
             "ipv6": "2001:db8::2",
         });
         assert!(valid_warp_config(&v));
+        assert!(!valid_account_config(&v, true));
+        assert!(valid_account_config(&v, false));
+        let mut team_v = v.clone();
+        team_v["access_token"] = "fixture-not-real".into();
+        team_v["id"] = "fixture-device".into();
+        assert!(valid_account_config(&team_v, true));
         assert_eq!(
             endpoint_v4(&v, WarpTransport::Quic),
             Some("192.0.2.1".parse().unwrap())
@@ -1014,7 +1237,7 @@ mod tests {
     fn proxy_arguments_use_only_local_listener_and_pinned_transport() {
         for mode in [WarpMode::Socks5, WarpMode::Tun, WarpMode::Http] {
             for transport in [WarpTransport::Quic, WarpTransport::Http2] {
-                let args = usque_args(mode, transport, 1081);
+                let args = usque_args(mode, transport, 1081, false);
                 assert_eq!(
                     args[0],
                     if mode == WarpMode::Http {
@@ -1088,9 +1311,82 @@ mod tests {
     }
 
     #[test]
+    fn zero_trust_names_and_files_are_isolated() {
+        for team in ["team-1", "x", "0"] {
+            assert!(valid_team(team));
+        }
+        for team in ["", "-bad", "bad-", "../x", "a.b", "HTTPS", "a/b", "a:b"] {
+            assert!(!valid_team(team));
+        }
+        let root = Path::new("warp");
+        assert_eq!(account_path(root, None, false), root.join("config.json"));
+        assert_eq!(
+            account_path(root, Some("team-1"), false),
+            root.join("config-zt-team-1.json")
+        );
+        assert_eq!(
+            account_path(root, Some("team-1"), true),
+            root.join("pending-zt-team-1.json")
+        );
+        assert_ne!(
+            account_path(root, Some("team-2"), false),
+            account_path(root, Some("team-1"), false)
+        );
+        for mode in [WarpMode::Socks5, WarpMode::Tun, WarpMode::Http] {
+            for transport in [WarpTransport::Quic, WarpTransport::Http2] {
+                let args = usque_args(mode, transport, 1081, true);
+                assert!(args
+                    .windows(2)
+                    .any(|p| p[0] == "-s" && p[1] == "zt-masque.cloudflareclient.com"));
+                assert!(!args.iter().any(|a| a.contains("insecure")));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_trust_token_validation_never_echoes_secrets() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let jwt = |claims: &str| {
+            format!(
+                "{}.{}.c2ln",
+                URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
+                URL_SAFE_NO_PAD.encode(claims)
+            )
+        };
+        let token = jwt(r#"{"iss":"https://team-1.cloudflareaccess.com","exp":4102444800}"#);
+        assert_eq!(team_token(&token, "team-1").unwrap(), token);
+        assert_eq!(
+            team_token(
+                &format!("com.cloudflare.warp://team-1/auth?token={token}"),
+                "team-1"
+            )
+            .unwrap(),
+            token
+        );
+        assert!(team_token(&token, "team-2").is_err());
+        let expired = jwt(r#"{"exp":1}"#);
+        assert!(team_token(&expired, "team-1").is_err());
+        assert!(team_token(
+            &format!("com.cloudflare.warp://a/?token={token}&token={token}"),
+            "team-1"
+        )
+        .is_err());
+        for malformed in [
+            "secret",
+            "https://example.com/?token=secret",
+            "a.b.c",
+            "a;b.c.d",
+        ] {
+            let error = team_token(malformed, "team-1").unwrap_err();
+            assert!(!error.contains(malformed));
+        }
+    }
+
+    #[test]
     fn prefs_roundtrip_defaults() {
         let prefs: WarpPrefs = serde_json::from_str("{}").unwrap();
         assert_eq!(prefs.mode, WarpMode::Socks5);
+        assert_eq!(prefs.team, None);
         assert_eq!(prefs.socks_port, 1080);
         assert_eq!(prefs.http_port, 8000);
     }

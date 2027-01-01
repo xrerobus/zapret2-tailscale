@@ -58,7 +58,8 @@ let autostart = false;
 const previewVpnProfiles = [{uid:'demo1',revision:'demo1-rev',kind:'VLESS',name:'Demo · Helsinki'},{uid:'demo2',revision:'demo2-rev',kind:'AWG',name:'Demo · Berlin'}];
 let previewVpnActive:number|null=null,previewVpnTun=false;
 const cancelledVpnScans=new Set<string>();
-const demoWarp={state:'stopped',mode:'socks5',registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080,pid:null as number|null,uptime_secs:0,proxy:null as string|null,warp:null as string|null,transport:null as string|null,last_error:null,exit_node_active:false,paused_engine:false};
+const demoWarpTeams=new Set<string>();
+const demoWarp={state:'stopped',mode:'socks5',registered:false,team:null as string|null,personal_registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080,pid:null as number|null,uptime_secs:0,proxy:null as string|null,warp:null as string|null,transport:null as string|null,last_error:null,exit_node_active:false,paused_engine:false};
 let previewWarpRevision=0;
 const previewNetwork: NetworkContext = {
   id: 'demo-network', selection_token:'demo', kind: 'wifi', metered: false, economy_mode: 'auto', economy: false,
@@ -252,7 +253,28 @@ mockIPC(async (command, payload) => {
     case 'vpn_traffic': return {};
     case 'vpn_totals': return null;
     case 'warp_usque_status': case 'warp_usque_refresh_trace': return {...demoWarp};
-    case 'warp_usque_register': case 'warp_usque_enroll': demoWarp.registered=true;return {...demoWarp};
+    case 'warp_usque_select_account': {
+      if(demoWarp.state!=='stopped')throw new Error('WARP busy');
+      const team=args?.team;
+      if(team!==null && (typeof team!=='string'|| !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(team)))throw new Error('Invalid team');
+      demoWarp.team=team;
+      demoWarp.registered=team?demoWarpTeams.has(team):demoWarp.personal_registered;
+      return {...demoWarp};
+    }
+    case 'warp_usque_team_login': return null; // Demo never navigates or sends credentials.
+    case 'warp_usque_reset_account': {
+      if(demoWarp.state!=='stopped'||!demoWarp.team||args?.team!==demoWarp.team)throw new Error('Select team and stop WARP');
+      demoWarpTeams.delete(demoWarp.team);demoWarp.registered=false;return {...demoWarp};
+    }
+    case 'warp_usque_team_register': {
+      if(demoWarp.state!=='stopped'||!demoWarp.team||args?.team!==demoWarp.team||demoWarp.registered)throw new Error('Select unregistered team');
+      demoWarpTeams.add(demoWarp.team);demoWarp.registered=true;return {...demoWarp};
+    }
+    case 'warp_usque_register': {
+      if(demoWarp.state!=='stopped'||demoWarp.team||demoWarp.registered)throw new Error('Select personal account');
+      demoWarp.personal_registered=true;demoWarp.registered=true;return {...demoWarp};
+    }
+    case 'warp_usque_enroll': return {...demoWarp};
     case 'warp_usque_set_mode': demoWarp.mode=String(args?.mode);return {...demoWarp};
     case 'warp_usque_set_ports': demoWarp.socks_port=Number(args?.socksPort);demoWarp.http_port=Number(args?.httpPort);return {...demoWarp};
     case 'warp_usque_start': {

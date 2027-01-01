@@ -613,6 +613,19 @@ export interface Translations {
     flushDnsTitle: string;
   };
   warpUsque: {
+    accountLabel: string;
+    personalAccount: string;
+    teamLabel: string;
+    selectTeam: string;
+    teamLogin: string;
+    teamLoginHint: string;
+    teamToken: string;
+    teamRegister: string;
+    teamConsent: string;
+    teamFailed: string;
+    teamPrivacy: string;
+    forgetTeam: string;
+    forgetTeamConfirm: string;
     title: string;
     subtitle: string;
     enable: string;

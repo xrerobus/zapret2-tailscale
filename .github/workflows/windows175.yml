@@ -39,6 +39,7 @@ jobs:
           npm run test:network
           node scripts/check-media.mjs
           node scripts/check-vpn-autotune.mjs
+          node scripts/check-warp-accounts.mjs
           node scripts/check-usage.mjs
           node scripts/check-seasons.mjs
           node scripts/check-lua.mjs
@@ -52,8 +53,10 @@ jobs:
         run: |
           foreach ($mode in @('socks','http-proxy')) {
             $help = (& bin/usque/usque.exe $mode --help | Out-String)
-            if ($LASTEXITCODE -ne 0 -or $help -notmatch '--http2' -or $help -notmatch '--always-reconnect' -or $help -notmatch '--connect-port') { throw "Pinned WARP core does not support required $mode flags" }
+            if ($LASTEXITCODE -ne 0 -or $help -notmatch '--http2' -or $help -notmatch '--always-reconnect' -or $help -notmatch '--connect-port' -or $help -notmatch '--sni-address') { throw "Pinned WARP core does not support required $mode flags" }
           }
+          $register = (& bin/usque/usque.exe register --help | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $register -notmatch '--jwt' -or $register -notmatch '--accept-tos') { throw 'Pinned WARP core has no Zero Trust registration support' }
       - name: Rust tests
         if: matrix.suite == 'tests'
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1

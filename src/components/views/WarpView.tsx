@@ -10,6 +10,8 @@ interface WarpStatus {
   state: string;
   mode: WarpMode;
   registered: boolean;
+  team: string | null;
+  personal_registered: boolean;
   binary_present: boolean;
   core_present: boolean;
   pid: number | null;
@@ -51,6 +53,8 @@ export const WarpView: React.FC = () => {
   const [cancelling, setCancelling] = useState(false);
   const [socksPort, setSocksPort] = useState("1080");
   const [httpPort, setHttpPort] = useState("8000");
+  const [teamDraft, setTeamDraft] = useState("");
+  const tokenInput = useRef<HTMLInputElement>(null);
   const [portsSaved, setPortsSaved] = useState(false);
   const dirty = useRef(false);
   const mounted = useRef(true);
@@ -147,6 +151,28 @@ export const WarpView: React.FC = () => {
   };
 
   const running = status?.state === "running";
+  const teamName = teamDraft.trim().toLowerCase();
+  const teamValid = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(teamName);
+  const accountDisabled = !status || running || busy !== null;
+  const selectTeam = () => void run("account", async () => {
+    if (!teamValid) return;
+    await invoke("warp_usque_select_account", { team: teamName });
+    if (tokenInput.current) tokenInput.current.value = "";
+  });
+  const signIn = () => {
+    if (!status?.team || accountDisabled) return;
+    void run("login", () => invoke("warp_usque_team_login", { team: status.team }));
+  };
+  const registerTeam = () => {
+    const field = tokenInput.current;
+    const jwt = field?.value.trim();
+    if (!field || !jwt || !status?.team || accountDisabled || !window.confirm(w.teamConsent)) return;
+    field.value = "";
+    void run("team-register", async () => {
+      try { await invoke("warp_usque_team_register", { team: status.team, jwt }); }
+      catch { throw new Error(w.teamFailed); } // Never render the token or raw IPC errors.
+    });
+  };
   const portsValid = validWarpPorts(socksPort, httpPort);
   const startDisabled = dirty.current || !status || running || busy !== null || !status.registered || !status.binary_present ||
     (status.mode === "tun" && (!status.core_present || status.exit_node_active));
@@ -225,6 +251,47 @@ export const WarpView: React.FC = () => {
       </section>
 
       <section className="t-card warp-card">
+        <h2 className="warp-section-title">{w.accountLabel}</h2>
+        <div className="warp-row">
+          <span className="warp-label">{status?.team ? `Zero Trust · ${status.team}` : w.personalAccount}</span>
+          <span className="warp-meta">{status?.registered ? w.registered : w.notRegistered}</span>
+        </div>
+        <div className="warp-actions">
+          <button type="button" className="t-btn t-btn-ghost" disabled={accountDisabled || !status?.team}
+            onClick={() => run("account", () => invoke("warp_usque_select_account", { team: null }))}>
+            {w.personalAccount}{status?.personal_registered ? " ✓" : ""}
+          </button>
+          <label className="warp-account-field">
+            {w.teamLabel}
+            <input className="t-input" type="text" maxLength={63} autoComplete="off" spellCheck={false}
+              placeholder="my-team" value={teamDraft} disabled={accountDisabled}
+              onChange={e => setTeamDraft(e.target.value)} />
+          </label>
+          <button type="button" className="t-btn t-btn-primary" disabled={accountDisabled || !teamValid || teamName === status?.team}
+            onClick={selectTeam}>{w.selectTeam}</button>
+        </div>
+        {status?.team && !status.registered && (
+          <>
+            <button type="button" className="t-btn t-btn-primary" disabled={accountDisabled || !status.binary_present}
+              onClick={signIn}>{w.teamLogin}</button>
+            <p className="warp-note">{w.teamLoginHint}</p>
+            <label className="warp-account-field">
+              {w.teamToken}
+              <input ref={tokenInput} className="t-input" type="password" autoComplete="off" spellCheck={false}
+                maxLength={16384} disabled={accountDisabled} />
+            </label>
+            <button type="button" className="t-btn t-btn-primary" disabled={accountDisabled || !status.binary_present}
+              onClick={registerTeam}>{busy === "team-register" ? w.starting : w.teamRegister}</button>
+          </>
+        )}
+        {status?.team && <button type="button" className="t-btn t-btn-ghost" disabled={accountDisabled}
+          onClick={() => { if (window.confirm(w.forgetTeamConfirm)) void run("reset-account", () => invoke("warp_usque_reset_account", { team: status.team })); }}>
+          {w.forgetTeam}
+        </button>}
+        <p className="warp-note">{w.teamPrivacy}</p>
+      </section>
+
+      <section className="t-card warp-card">
         <h2 className="warp-section-title">{w.modeLabel}</h2>
         <div className="warp-modes">
           {MODES.map((m) => (
@@ -279,7 +346,7 @@ export const WarpView: React.FC = () => {
           <button
             type="button"
             className="t-btn t-btn-primary"
-            disabled={!status?.binary_present || busy !== null || running || !!status?.registered}
+            disabled={!status?.binary_present || busy !== null || running || !!status?.registered || !!status?.team}
             onClick={() => { if (window.confirm(w.registerHint)) void run("register", () => invoke("warp_usque_register")); }}
           >
             {busy === "register" ? w.starting : w.register}
@@ -301,7 +368,7 @@ export const WarpView: React.FC = () => {
             <RefreshCw size={14} aria-hidden /> {w.check}
           </button>
         </div>
-        <p className="warp-note">{w.registerHint}</p>
+        {!status?.team && <p className="warp-note">{w.registerHint}</p>}
         <p className="warp-note">{status?.registered ? w.registered : w.notRegistered}</p>
         <p className="warp-note">{w.isolationNote}</p>
       </section>
