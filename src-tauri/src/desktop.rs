@@ -259,7 +259,11 @@ async fn main() {
                     state.warp_usque.monitor(&state, &mut rev).await;
                     state.vpn.monitor(&state, *rev).await;
                     let pending = state.vpn.pending.lock().take();
-                    if let Some(p) = pending { let _=p.resume(&state,*rev).await; }
+                    if let Some(p) = pending {
+                        if let Err(error) = p.resume(&state,*rev).await {
+                            if !error.starts_with("Zapret restoration deferred:") { eprintln!("Tunnel restoration: {error}"); }
+                        }
+                    }
                 }
             });
             let auto=app.handle().clone();

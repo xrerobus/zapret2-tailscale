@@ -608,6 +608,10 @@ impl WarpUsqueManager {
         }
     }
 
+    fn take_proxy_restore(&self) -> Option<Pause> {
+        self.inner.lock().session.as_mut()?.warp_restore.take()
+    }
+
     pub async fn stop(&self) -> Option<Pause> {
         let sess = {
             let mut inner = self.inner.lock();
@@ -634,6 +638,7 @@ impl WarpUsqueManager {
             .is_some_and(Session::dead);
         if died || (self.tun() && blocked(s).await) {
             let proxy = !self.tun();
+            let backup = self.take_proxy_restore();
             let cause = if died {
                 "Процесс WARP завершился"
             } else {
@@ -642,7 +647,7 @@ impl WarpUsqueManager {
             let cleanup = if let Some(p) = self.stop().await {
                 p.resume(s, *rev).await
             } else if proxy {
-                restore_proxy_filter(s, rev).await
+                restore_proxy_filter(s, rev, backup).await
             } else {
                 Ok(())
             };
@@ -873,42 +878,49 @@ async fn verify_warp(
 
 /// Clean up an exclusion even after a failed restart. Never restart a
 /// custom/manual strategy or override a newly selected Exit Node.
-async fn restore_proxy_filter(s: &AppState, rev: &mut u32) -> Result<(), String> {
-    let before = snapshot(s).await?;
-    match reload_filter(s, rev, None).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            if before.state == crate::engine::SupervisorState::Running && !before.active_custom_args
-            {
-                let current = snapshot(s).await?;
-                if matches!(
-                    current.state,
-                    crate::engine::SupervisorState::Stopped | crate::engine::SupervisorState::Error
-                ) && !current.exit_guard.exit_node_active
-                    && !current.exit_guard.paused
-                    && !current.exit_guard.resume_pending
-                    && current.exit_guard.last_error.is_none()
-                {
-                    if let Some(id) = before.active_strategy {
-                        let backend = s.backend.read().clone();
-                        return backend.start(Some(id), None).await.map_err(|restore| {
-                            format!("{error}; не удалось восстановить стратегию: {restore}")
-                        });
-                    }
-                }
-            }
-            Err(error)
+async fn restore_proxy_filter(s: &AppState, rev: &mut u32, backup: Option<Pause>) -> Result<(), String> {
+    let before = match snapshot(s).await {
+        Ok(v) => v,
+        Err(error) => return match backup {
+            Some(p) => p.resume(s, *rev).await,
+            None => Err(error),
+        },
+    };
+    if before.state != crate::engine::SupervisorState::Running {
+        // A proxy session can outlive the originally running engine. The
+        // live status alone no longer contains its strategy; retain the
+        // precise pre-WARP run with its original ownership fence.
+        if let Some(p) = backup {
+            return p.resume(s, *rev).await;
         }
+    }
+    // The filter reload itself can return before the engine's first
+    // failure is observed. Preserve whichever named strategy was actually
+    // running at shutdown (including a later user-selected replacement).
+    let reload = reload_filter(s, rev, None).await;
+    if let Some(current) = Pause::remember(&before, *rev) {
+        match (reload, current.resume(s, *rev).await) {
+            (Ok(()), result) => result,
+            (Err(error), Ok(())) => {
+                // A failed reload may have recovered the engine already,
+                // or have been superseded; do not claim clean success.
+                Err(error)
+            }
+            (Err(error), Err(restore)) => Err(format!("{error}; {restore}")),
+        }
+    } else {
+        reload
     }
 }
 
-async fn cleanup_session(s: &AppState, rev: &mut u32, ss: Session) -> Result<(), String> {
+async fn cleanup_session(s: &AppState, rev: &mut u32, mut ss: Session) -> Result<(), String> {
+    let backup = ss.warp_restore.take();
     if let Some(pause) = ss.stop().await {
         pause.resume(s, *rev).await
     } else {
         // Session::stop has dropped the WARP lease. Rebuild the live filter
         // without the exclusion before trying another transport.
-        restore_proxy_filter(s, rev).await
+        restore_proxy_filter(s, rev, backup).await
     }
 }
 
@@ -950,6 +962,7 @@ async fn start_attempt(
         WarpMode::Socks5 => prefs.socks_port,
     })
     .map_err(AttemptFailure::fatal)?;
+    let baseline = snapshot(state).await.map_err(AttemptFailure::fatal)?;
     let mut ss = Session::new().map_err(AttemptFailure::fatal)?;
     // Even for TUN, prove the local proxy works before pausing the engine
     // or writing any routes. This lease excludes exactly the active endpoint.
@@ -957,6 +970,7 @@ async fn start_attempt(
     reload_filter(state, rev, Some(&mut ss))
         .await
         .map_err(AttemptFailure::fatal)?;
+    ss.warp_restore = Pause::remember(&baseline, *rev);
     let local_result = async {
         w.check_cancelled(request_id)?;
         let path = w.config_path();
@@ -998,6 +1012,13 @@ async fn start_attempt(
                 return Err("Конфликт локальных портов. Повторите запуск".into());
             }
             ss.prepare_tun(state, rev).await?;
+            // If proxy preflight's filter reload stopped the engine before
+            // prepare_tun sampled it, retain the original named run.
+            if !ss.pause.as_ref().is_some_and(Pause::paused) {
+                if let Some(original) = ss.warp_restore.take() {
+                    ss.pause = Some(original.at_revision(*rev));
+                }
+            }
             w.check_cancelled(request_id)?;
             // This bypass is the transport selected above, never the H3 IP for H2.
             let cfg = config(socks(port), true, listener, Some(ip), vec![], vec![]);
@@ -1133,10 +1154,11 @@ pub async fn warp_usque_stop(
         return Ok(w.view(actual_exit(&state).await));
     }
     let proxy = w.is_running() && !w.tun();
+    let backup = w.take_proxy_restore();
     let result = if let Some(p) = w.stop().await {
         p.resume(&state, *rev).await
     } else if proxy {
-        restore_proxy_filter(&state, &mut rev).await
+        restore_proxy_filter(&state, &mut rev, backup).await
     } else {
         Ok(())
     };

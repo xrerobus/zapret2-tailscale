@@ -105,6 +105,34 @@ pub async fn blocked(s: &AppState) -> bool {
 pub struct Pause {
     strategy: Option<String>,
     revision: u32,
+    attempts: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeDecision {
+    Release,
+    Defer,
+    Start,
+}
+
+fn resume_decision(
+    owned: bool,
+    state: SupervisorState,
+    pid: Option<u32>,
+    custom: bool,
+    blocked: bool,
+) -> ResumeDecision {
+    if !owned || (state == SupervisorState::Running && pid.is_some_and(|p| p > 0)) {
+        ResumeDecision::Release
+    } else if blocked || matches!(state, SupervisorState::Starting | SupervisorState::Stopping) {
+        ResumeDecision::Defer
+    } else if matches!(state, SupervisorState::Stopped | SupervisorState::Error)
+        && pid.is_none() && !custom
+    {
+        ResumeDecision::Start
+    } else {
+        ResumeDecision::Defer
+    }
 }
 pub async fn pause(s: &AppState, rev: &mut u32) -> Result<Pause, String> {
     if !crate::platform::privileges::is_elevated().unwrap_or(false) {
@@ -132,27 +160,116 @@ pub async fn pause(s: &AppState, rev: &mut u32) -> Result<Pause, String> {
     Ok(Pause {
         strategy,
         revision: *rev,
+        attempts: 0,
     })
 }
 impl Pause {
     pub fn paused(&self) -> bool {
         self.strategy.is_some()
     }
+
+    pub fn remember(v: &crate::engine::supervisor::SupervisorStatus, revision: u32) -> Option<Self> {
+        if !v.pid.is_some_and(|pid| pid > 0) { return None; }
+        Self::remember_named(v.state, v.active_custom_args, v.active_strategy.clone(), revision)
+    }
+
+    fn remember_named(state: SupervisorState, custom: bool, strategy: Option<String>, revision: u32) -> Option<Self> {
+        if state != SupervisorState::Running || custom {
+            return None;
+        }
+        Some(Self { strategy: Some(strategy?), revision, attempts: 0 })
+    }
+
+    pub fn at_revision(mut self, revision: u32) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    fn defer(mut self, s: &AppState, reason: &str, count: bool) -> Result<(), String> {
+        if count {
+            self.attempts = self.attempts.saturating_add(1);
+        }
+        if self.attempts < 3 {
+            let mut pending = s.vpn.pending.lock();
+            // Never replace another pending restoration; its owner may
+            // represent a newer explicit action. Monitor takes its own token.
+            if pending.is_none() { *pending = Some(self); }
+            Err(format!("Zapret restoration deferred: {reason}"))
+        } else {
+            Err(format!("Zapret restoration failed: {reason}"))
+        }
+    }
+
     pub async fn resume(self, s: &AppState, revision: u32) -> Result<(), String> {
         if self.revision != revision || self.strategy.is_none() {
             return Ok(());
         }
-        if blocked(s).await {
-            *s.vpn.pending.lock() = Some(self);
-            return Ok(());
+        // Never start against another active tunnel, including one created
+        // while this restoration was pending.
+        if s.vpn.tun() || s.warp_usque.tun() {
+            return self.defer(s, "another TUN is active", false);
         }
-        if snapshot(s).await?.state == SupervisorState::Stopped {
-            let b = s.backend.read().clone();
-            b.start(self.strategy, None).await?;
+        // One authoritative snapshot; a transient IPC failure must not
+        // consume the only remembered strategy.
+        let v = match snapshot(s).await {
+            Ok(v) => v,
+            Err(error) => return self.defer(s, &error, true),
+        };
+        let guarded = v.exit_guard.exit_node_active || v.exit_guard.last_error.is_some()
+            || v.exit_guard.paused || v.exit_guard.resume_pending;
+        match resume_decision(true, v.state, v.pid, v.active_custom_args, guarded) {
+            ResumeDecision::Release => Ok(()),
+            ResumeDecision::Defer => {
+                let transient = matches!(v.state, SupervisorState::Starting | SupervisorState::Stopping);
+                self.defer(s, "engine or Exit Node is not ready", !guarded && !transient)
+            },
+            ResumeDecision::Start => {
+                let b = s.backend.read().clone();
+                if let Err(error) = b.start(self.strategy.clone(), None).await {
+                    if error.contains("ADMIN_REQUIRED") { return Err("Zapret restoration failed: administrator rights required".into()); }
+                    return self.defer(s, &error, true);
+                }
+                // A successful RPC alone is insufficient: the engine can
+                // exit immediately, or enter its own recovery worker.
+                match snapshot(s).await {
+                    Ok(current) if current.state == SupervisorState::Running && current.pid.is_some_and(|pid| pid > 0) => {
+                        if !current.active_custom_args && current.active_strategy == self.strategy { Ok(()) }
+                        else { Err("Zapret restoration superseded by another live strategy".into()) }
+                    },
+                    Ok(_) => self.defer(s, "engine did not report running", true),
+                    Err(error) => self.defer(s, &error, true),
+                }
+            }
         }
-        Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn restoration_does_not_consume_owned_pause_on_transient_states() {
+    use ResumeDecision::*;
+    let backup = Pause::remember_named(SupervisorState::Running, false, Some("EXP1".into()), 7).unwrap();
+    // Regression: a proxy's original engine can die before WARP stops.
+    // The stop-time snapshot is Stopped and has no strategy, but the
+    // original named preset remains available only at its owned revision.
+    assert_eq!(backup.strategy.as_deref(), Some("EXP1"));
+    assert_eq!(resume_decision(backup.revision == 7, SupervisorState::Stopped, None, false, false), Start);
+    assert_eq!(resume_decision(backup.revision == 8, SupervisorState::Stopped, None, false, false), Release);
+    assert!(Pause::remember_named(SupervisorState::Stopped, false, None, 7).is_none());
+    assert!(Pause::remember_named(SupervisorState::Running, true, Some("custom".into()), 7).is_none());
+
+    assert_eq!(resume_decision(true, SupervisorState::Stopped, None, false, false), Start);
+    assert_eq!(resume_decision(true, SupervisorState::Error, None, false, false), Start);
+    assert_eq!(resume_decision(true, SupervisorState::Starting, None, false, false), Defer);
+    assert_eq!(resume_decision(true, SupervisorState::Stopping, Some(1), false, false), Defer);
+    assert_eq!(resume_decision(true, SupervisorState::Error, Some(1), false, false), Defer);
+    assert_eq!(resume_decision(true, SupervisorState::Stopped, None, false, true), Defer);
+    assert_eq!(resume_decision(true, SupervisorState::Stopped, None, true, false), Defer);
+    assert_eq!(resume_decision(true, SupervisorState::Running, Some(1), false, false), Release);
+    assert_eq!(resume_decision(true, SupervisorState::Running, None, false, false), Defer);
+    assert_eq!(resume_decision(false, SupervisorState::Stopped, None, false, false), Release);
+}
+
 use serde_json::{json, Value};
 pub fn core() -> Option<PathBuf> {
     binary("sing-box/sing-box-1.14.11-lx.61-windows-amd64/sing-box.exe")
@@ -236,6 +353,7 @@ pub struct Session {
     pub children: Vec<Child>,
     pub(crate) job: JobObject,
     pub pause: Option<Pause>,
+    pub warp_restore: Option<Pause>,
     pub port: u16,
 }
 impl Session {
@@ -249,6 +367,7 @@ impl Session {
             children: vec![],
             job: JobObject::create().map_err(|e| e.to_string())?,
             pause: None,
+            warp_restore: None,
             port: 0,
         })
     }
