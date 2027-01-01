@@ -724,6 +724,9 @@ async fn graceful_exit_inner(
         let _ = tokio::time::timeout(Duration::from_secs(5), tgproxy.stop()).await;
     }
 
+    // Terminate only browser-reserve sessions before normal app shutdown.
+    crate::smart_route::stop_all().await;
+
     // Stop our own WARP (usque) child and clean its TUN routes.
     {
         app.state::<AppState>().vpn.stop().await;

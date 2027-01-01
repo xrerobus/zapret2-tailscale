@@ -382,6 +382,9 @@ pub async fn vpn_connect(
 ) -> Result<(), String> {
     let mut rev = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
+    if tun && crate::smart_route::active().await {
+        return Err("Stop browser reserve before starting TUN".into());
+    }
     if state.vpn.active() {
         return Err("Сначала отключите VPN".into());
     }
@@ -745,3 +748,37 @@ mod link_tests {
 }
 #[cfg(test)]
 mod vm173;
+
+// Independent browser reserve sidecars. Do not call vpn_connect, prepare_tun,
+// set a system proxy or stop the user's regular session.
+pub(crate) fn smart_profile_name(id: usize, revision: &str) -> Result<String, String> {
+    let list = profiles()?;
+    let p = list.get(id).ok_or("VPN profile not found")?;
+    p.verify_revision(Some(revision))?;
+    if p.kind == "MTProto" { return Err("MTProto is not a browser VPN".into()); }
+    Ok(p.name.clone())
+}
+pub(crate) async fn smart_proxy_session(
+    state: &AppState, id: usize, revision: &str,
+) -> Result<Session, String> {
+    let list = profiles()?;
+    let p = list.get(id).ok_or("VPN profile not found")?;
+    p.verify_revision(Some(revision))?;
+    if p.kind == "MTProto" { return Err("MTProto is not a browser VPN".into()); }
+    let mut session = Session::new()?;
+    let port = available(0)?;
+    if xray::supported(&p.kind, &p.node) {
+        xray::start(&mut session, &p.node, port).await?;
+    } else if p.kind == "MASQUE" {
+        let file = tempfile::Builder::new().suffix(".json").tempfile_in(dir()).map_err(|e| e.to_string())?;
+        serde_json::to_writer(file.as_file(), &p.node).map_err(|e| e.to_string())?;
+        session.usque(file.path(), port, false).await?;
+    } else {
+        let mut rev = 0;
+        let mut node=p.node.clone();
+        // Force WireGuard/AWG to its userspace endpoint for browser SOCKS.
+        if node["type"] == "wireguard" { node["system"] = json!(false); }
+        session.sing(state, &mut rev, config(node, false, port, None, vec![], vec![]), false, port).await?;
+    }
+    Ok(session)
+}

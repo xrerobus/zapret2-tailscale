@@ -1,6 +1,7 @@
 import { useNetwork } from '../../utils/network';
 import { loadOptions, VpnOptions } from "./VpnOptions";
 import { TrafficSummary } from "../ConnectionCenter";
+import { SmartBrowserCard } from "./SmartBrowserCard";
 import { useCallback, useEffect, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Shield, Trash2, Upload, Settings2, X } from "lucide-react";
@@ -221,6 +222,7 @@ export default function VpnView() {
       {tr('Переподключиться','Перепідключитися','Reconnect')}
     </button>}
     <TrafficSummary/>
+    <SmartBrowserCard profiles={status?.profiles??[]} tun={status?.tun}/>
     <section className="t-card warp-card">
       {/^https?:/.test(text.trim())&&<input className="t-input" autoComplete="off" placeholder="Название группы подписки" value={group} onChange={e=>setGroup(e.target.value)}/>}
       <textarea className="t-input" rows={3} value={text} placeholder={l[1]} spellCheck={false} autoComplete="off" disabled={busy} onChange={e => setText(e.target.value)}/>

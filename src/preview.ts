@@ -57,6 +57,9 @@ let engineRevision = 0;
 let autostart = false;
 const previewVpnProfiles = [{uid:'demo1',revision:'demo1-rev',kind:'VLESS',name:'Demo · Helsinki'},{uid:'demo2',revision:'demo2-rev',kind:'AWG',name:'Demo · Berlin'}];
 let previewVpnActive:number|null=null,previewVpnTun=false;
+type DemoSmart = {running:boolean;pac_url:string|null;domains:string[];vpn_name:string|null;routes:{host:string;route:string}[]};
+const demoSmartStopped=():DemoSmart=>({running:false,pac_url:null,domains:[],vpn_name:null,routes:[]});
+let demoSmart=demoSmartStopped();
 const cancelledVpnScans=new Set<string>();
 const demoWarpTeams=new Set<string>();
 const demoWarp={state:'stopped',mode:'socks5',registered:false,team:null as string|null,personal_registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080,pid:null as number|null,uptime_secs:0,proxy:null as string|null,warp:null as string|null,transport:null as string|null,last_error:null,exit_node_active:false,paused_engine:false};
@@ -230,6 +233,15 @@ mockIPC(async (command, payload) => {
       return through;
     }
     case 'list_strategies': return strategies;
+    case 'smart_status': return demoSmart;
+    case 'smart_start': {
+      const p=previewVpnProfiles[Number(args?.vpnId)];
+      const domains=Array.isArray(args?.domains)?args.domains.map(String):[];
+      if(demoSmart.running||previewVpnTun||demoWarp.mode==='tun'&&demoWarp.state==='running'||!demoWarp.registered||!p||p.revision!==args?.vpnRevision||!domains.length||domains.some(d=>! /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(d)))throw new Error('Browser reserve unavailable');
+      demoSmart={running:true,pac_url:'file:///demo/smart-browser.pac',domains,vpn_name:p.name,routes:[]};
+      return demoSmart;
+    }
+    case 'smart_stop': demoSmart=demoSmartStopped();return;
     case 'vpn_status': return {profiles:previewVpnProfiles,active:previewVpnActive,tun:previewVpnTun,protected:false,port:previewVpnActive===null?null:2080,domains:[],processes:[]};
     case 'vpn_ping': {
       const p=previewVpnProfiles[Number(args?.id)];
@@ -245,6 +257,7 @@ mockIPC(async (command, payload) => {
       return;
     }
     case 'vpn_connect': {
+      if(args?.tun&&demoSmart.running)throw new Error('Stop browser reserve before TUN');
       const p=previewVpnProfiles[Number(args?.id)];
       if(!p||(args?.expectedRevision&&args.expectedRevision!==p.revision))throw new Error('VPN profile changed');
       previewVpnActive=Number(args?.id);previewVpnTun=Boolean(args?.tun);return;
@@ -278,6 +291,7 @@ mockIPC(async (command, payload) => {
     case 'warp_usque_set_mode': demoWarp.mode=String(args?.mode);return {...demoWarp};
     case 'warp_usque_set_ports': demoWarp.socks_port=Number(args?.socksPort);demoWarp.http_port=Number(args?.httpPort);return {...demoWarp};
     case 'warp_usque_start': {
+      if(demoSmart.running&&demoWarp.mode==='tun')throw new Error('Stop browser reserve before TUN');
       if(!demoWarp.registered)throw new Error('Demo WARP not registered');
       const revision=++previewWarpRevision;
       demoWarp.state='starting';

@@ -1,0 +1,41 @@
+// Real demo IPC with mocked imports: never touches a real network or process.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+import ts from 'typescript';
+let invoke;
+const requireMock=name=>{
+  if(name==='@tauri-apps/api/mocks')return {mockIPC:fn=>{invoke=fn},mockWindows:()=>{}};
+  if(name==='@tauri-apps/api/event')return {emit:async()=>{}};
+  if(name==='./utils/accent')return {readStoredAccent:()=>null};
+  if(name==='./utils/probeHistory')return {targets:['youtube','discord','discord_voice','telegram','twitter','cloudflare']};
+  throw new Error('Unexpected import: '+name);
+};
+vm.runInNewContext(ts.transpileModule(readFileSync('src/preview.ts','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{exports:{},require:requireMock,document:{title:'',documentElement:{dataset:{}}},setTimeout,clearTimeout});
+assert.equal((await invoke('smart_status')).running,false);
+const args={domains:['twitch.tv','ttvnw.net'],vpnId:0,vpnRevision:'demo1-rev'};
+await assert.rejects(invoke('smart_start',args),'registration required');
+await invoke('warp_usque_register');
+await assert.rejects(invoke('smart_start',{...args,vpnRevision:'stale'}));
+const result=await invoke('smart_start',args);
+assert.equal(result.running,true);assert.equal(result.vpn_name,'Demo · Helsinki');
+assert.equal((await invoke('warp_usque_status')).state,'stopped','enabling reserve does not start normal WARP');
+assert.equal((await invoke('vpn_status')).active,null,'enabling reserve does not start normal VPN');
+await assert.rejects(invoke('smart_start',args),'cannot overlap sessions');
+await assert.rejects(invoke('vpn_connect',{id:0,expectedRevision:'demo1-rev',tun:true}),'smart mode blocks TUN');
+await invoke('smart_stop');assert.equal((await invoke('smart_status')).running,false);
+await invoke('vpn_connect',{id:0,expectedRevision:'demo1-rev',tun:true});
+await assert.rejects(invoke('smart_start',args),'TUN prevents browser reserve');
+await invoke('vpn_stop');
+console.log('PASS smart browser reserve demo: explicit activation, registered account and valid profile, no normal VPN/WARP, no TUN');
+// Exercise the exact PAC template used by Rust rather than a copied approximation.
+const source=readFileSync('src-tauri/src/smart_route.rs','utf8');
+const line=source.split('\n').find(l=>l.includes('format!("function FindProxyForURL'));
+assert(line,'Rust PAC template missing');
+const template=JSON.parse(line.slice(line.indexOf('format!(')+8,line.lastIndexOf(')')).trim());
+const pac=template.replace('{d}',JSON.stringify(['twitch.tv','ttvnw.net','jtvnw.net','twitchcdn.net'])).replace('{PORT}','18687').replace(/\{\{/g,'{').replace(/\}\}/g,'}');
+const sandbox={};vm.runInNewContext(pac,sandbox);
+for(const h of ['gql.twitch.tv','TWITCH.TV.','usher.ttvnw.net','static-cdn.jtvnw.net','static.twitchcdn.net'])assert.equal(sandbox.FindProxyForURL('https://'+h,h),'PROXY 127.0.0.1:18687; DIRECT');
+for(const h of ['chatgpt.com','ozon.ru','twitch.tv.bad.example','nottwitch.tv','localhost'])assert.equal(sandbox.FindProxyForURL('https://'+h,h),'DIRECT');
+assert.equal(sandbox.FindProxyForURL('http://www.twitch.tv/','www.twitch.tv'),'DIRECT');
+console.log('PASS production PAC: only explicitly listed HTTPS domains, direct for all other requests');

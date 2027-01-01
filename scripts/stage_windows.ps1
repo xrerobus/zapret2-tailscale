@@ -37,6 +37,6 @@ foreach ($name in 'WinDivert.dll','WinDivert64.sys','cygwin1.dll','winws2.exe') 
 [void][IO.Directory]::CreateDirectory((Join-Path $out 'configs'))
 [void][IO.Directory]::CreateDirectory((Join-Path $out 'docs'))
 'Local settings and custom profiles are saved here.' | Set-Content (Join-Path $out 'configs\README.txt') -Encoding ascii
-foreach ($name in 'WARP-VPN.md','TAILSCALE.md','THIRD_PARTY_NOTICES.md','TRANSPORTS.md','windows-installer.md') {
+foreach ($name in 'WARP-VPN.md','SMART-BROWSER.md','TAILSCALE.md','THIRD_PARTY_NOTICES.md','TRANSPORTS.md','windows-installer.md') {
     Copy-Item -LiteralPath (Join-Path $root "docs\$name") -Destination (Join-Path $out 'docs')
 }

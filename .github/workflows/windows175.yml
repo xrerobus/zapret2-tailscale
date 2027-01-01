@@ -1,7 +1,7 @@
 name: Windows 175 verification
 on:
   push:
-    branches: [qa/windows-175]
+    branches: [qa/windows-175, qa/smart-browser]
 permissions:
   contents: read
 jobs:
@@ -40,6 +40,7 @@ jobs:
           node scripts/check-media.mjs
           node scripts/check-vpn-autotune.mjs
           node scripts/check-warp-accounts.mjs
+          node scripts/check-smart-browser.mjs
           node scripts/check-usage.mjs
           node scripts/check-seasons.mjs
           node scripts/check-lua.mjs

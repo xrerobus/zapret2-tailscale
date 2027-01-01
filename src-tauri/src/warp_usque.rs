@@ -1059,6 +1059,9 @@ async fn connect_warp(
         return Err("Неполный конфиг WARP; проверьте регистрацию".into());
     }
     let tun = prefs.mode == WarpMode::Tun;
+    if tun && crate::smart_route::active().await {
+        return Err("Stop browser reserve before starting TUN".into());
+    }
     if (tun && (state.vpn.active() || blocked(state).await)) || state.vpn.tun() {
         return Err("Конфликт VPN или Exit Node".into());
     }
@@ -1430,4 +1433,42 @@ mod tests {
         assert_eq!(prefs.socks_port, 1080);
         assert_eq!(prefs.http_port, 8000);
     }
+}
+
+// Browser-only reserve: a dedicated SOCKS sidecar, no filter reload, lease,
+// system proxy, TUN, registration or change to the user's normal session.
+#[derive(Clone)]
+pub(crate) struct SmartWarpAccount {
+    path: PathBuf,
+    zero_trust: bool,
+}
+impl WarpUsqueManager {
+    pub(crate) fn smart_account(&self) -> Result<SmartWarpAccount, String> {
+        let team = self.inner.lock().prefs.team.clone();
+        let path = account_path(&warp_dir(), team.as_deref(), false);
+        if !read_registered(&path, team.is_some()) {
+            return Err("Register WARP before enabling browser reserve".into());
+        }
+        Ok(SmartWarpAccount { path, zero_trust: team.is_some() })
+    }
+}
+pub(crate) async fn smart_proxy_session(account: &SmartWarpAccount) -> Result<Session, String> {
+    if !read_registered(&account.path, account.zero_trust) {
+        return Err("Selected WARP account is not registered".into());
+    }
+    for transport in [WarpTransport::Quic, WarpTransport::Http2] {
+        let mut ss = Session::new()?;
+        let port = available(0)?;
+        let result = tokio::time::timeout(Duration::from_secs(8), async {
+            start_proxy(&mut ss, &account.path, WarpMode::Socks5, transport, port, account.zero_trust).await?;
+            if trace(Some(&proxy_url(WarpMode::Socks5, port))).await != "on" || ss.dead() {
+                return Err("WARP verification failed".to_string());
+            }
+            Ok(())
+        }).await;
+        if matches!(result, Ok(Ok(()))) { return Ok(ss); }
+        // Own job only; the working engine and normal WARP are untouched.
+        let _ = ss.stop().await;
+    }
+    Err("WARP reserve not reachable".into())
 }

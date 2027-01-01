@@ -5,6 +5,7 @@ mod network;
 mod gui_instance;
 mod warp;
 mod warp_usque;
+mod smart_route;
 mod tunnels;
 mod vpn;
 mod engine;
@@ -769,6 +770,9 @@ async fn main() {
             vpn::vpn_totals,
             vpn::vpn_processes,
             vpn::vpn_remove,
+            smart_route::smart_start,
+            smart_route::smart_status,
+            smart_route::smart_stop,
             warp_usque::warp_usque_status,
             warp_usque::warp_usque_register,
             warp_usque::warp_usque_select_account,
