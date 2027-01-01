@@ -1,0 +1,45 @@
+name: Transfer verified 1.7.5 installer
+on:
+  push:
+    branches:
+      - qa/release-175-transfer
+permissions:
+  actions: read
+  contents: write
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: xrerobus/zapret2-tailscale
+      EXPECTED_SHA: 941cde39fc41cca10a0bc4392b7e59e1c0cd7a64
+    steps:
+      - name: Download exact verified QA artifact and validate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/$GH_REPO/actions/runs/53188873930 | jq -e --arg sha "$EXPECTED_SHA" '.head_sha == $sha and .conclusion == "success"'
+          gh api repos/$GH_REPO/actions/artifacts/18420764742/zip > verified.zip
+          test "$(stat -c %s verified.zip)" = 222120774
+          echo '2de011020764a12b5af9ff8229fb359eb7702406f5ed5b4eb95538b5164df70b  verified.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import zipfile, shutil, pathlib, re
+          n="zapret2-v1.7.5-windows-x64-setup.exe"
+          with zipfile.ZipFile("verified.zip") as z:
+              for f in (n, n+".sha256"):
+                  assert z.namelist().count(f)==1
+                  with z.open(f) as src, open(f,"xb") as dst:
+                      shutil.copyfileobj(src,dst)
+          s=pathlib.Path(n+".sha256").read_text().strip()
+          assert re.fullmatch(r"[a-fA-F0-9]{64}\s+"+re.escape(n),s)
+          PY
+          sha256sum -c zapret2-v1.7.5-windows-x64-setup.exe.sha256
+          sha256sum zapret2-v1.7.5-windows-x64-setup.exe.sha256
+      - name: Upload exact files into existing draft (do not publish)
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view v1.7.5 --json isDraft,targetCommitish,assets | jq -e --arg sha "$EXPECTED_SHA" '.isDraft and .targetCommitish == $sha and (.assets|length)==0'
+          gh release upload v1.7.5 zapret2-v1.7.5-windows-x64-setup.exe zapret2-v1.7.5-windows-x64-setup.exe.sha256
+          gh release view v1.7.5 --json isDraft,assets
