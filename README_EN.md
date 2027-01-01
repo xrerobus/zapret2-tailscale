@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Independent fork of <a href="https://github.com/mqclass/zapret2-gui">mqclass/zapret2-gui</a></strong><br />
-  Adds a <strong>Tailscale</strong> tab: status, connect/disconnect, exit-node picker, preferences and updates for the official client, plus automatic pausing of DPI bypass while an exit node is active.<br />
+  Adds official <strong>Tailscale</strong> integration, multi-protocol VPN, WARP/Zero Trust, advanced strategy selection and an optional smart browser fallback.<br />
   Not affiliated with or endorsed by mqclass or Tailscale Inc. Tailscale is a trademark of Tailscale Inc.
 </p>
 
@@ -27,17 +27,26 @@
 <p align="center">
   <img src="assets/screenshot-en.png" width="900" alt="Home in the Dawn theme with a sun-shaped start button, service shortcuts and response times" />
   <br />
-  <sub>Version 1.7.1 · Dawn theme · Simulated connection data</sub>
+  <sub>Current release 1.7.5 · Windows x64 · UI illustration with simulated connection data</sub>
 </p>
 
 I wanted zapret2-gui to be easy to use from the first launch. Choose a service on the home screen and press the start button. The app loads a preset for that service.
 
 The [zapret2](https://github.com/bol-van/zapret2) engine runs on your computer. The main mode works without a VPN and keeps your public IP address and location unchanged. Results depend on your provider and the type of restriction.
 
+## Current release
+
+[**1.7.5 for Windows x64**](https://github.com/xrerobus/zapret2-tailscale/releases/tag/v1.7.5) includes strategy combination and checks, configurable VPN auto-tuning, WARP Zero Trust enrollment, preset recovery and experimental smart browser fallback. Both [Windows QA jobs](https://github.com/xrerobus/zapret2-tailscale/actions/runs/53188873930) passed; real service accessibility depends on the network. The installer and SHA-256 checksum are in Assets.
+
 ## What it does
 
+- **Built-in VPN.** TUN and local SOCKS5/HTTP using sing-box, Xray and tun2proxy; import HTTPS subscriptions, links and supported config files; auto-tune for speed and stability.
+- **Per-app routing and Kill Switch.** sing-box app selection, exclusions and blocking; protect against direct connections on TUN failure.
+- **WARP / Zero Trust.** Separate accounts, isolated SOCKS5 and TUN, connection verification and preset recovery. See [WARP and VPN](docs/WARP-VPN.md).
+- **Smart browser fallback (experimental).** Selected HTTPS domains try direct, then WARP, then VPN. Manual browser PAC setup keeps all other sites direct; disabled by default, no TUN or system route changes. [Guide](docs/SMART-BROWSER.md).
+
 - **Service presets.** Choose YouTube, Discord & games, or Everything at once on the home screen.
-- **Automatic selection.** The app compares presets using network checks. Try a video or a voice call yourself to confirm the result.
+- **Automatic selection.** Compares presets and compatible pairs across multiple finalist checks; continues the search if a candidate crashes. Try a video or voice call yourself to confirm the result.
 - **Telegram.** A built-in bridge for the desktop client and for your phone over the local network.
 - **Per-app routing.** Apply settings only to selected programs, or exclude them instead.
 - **DNS.** Provider presets, your own IPv4 addresses, and split DNS for specific domains only.
@@ -48,10 +57,10 @@ The [zapret2](https://github.com/bol-van/zapret2) engine runs on your computer. 
 
 ## First launch
 
-Download [stable release 1.7.1](https://github.com/xrerobus/zapret2-tailscale/releases/tag/v1.7.1) for **Windows 10 or 11, x64**.
+Download the [latest release](https://github.com/xrerobus/zapret2-tailscale/releases/latest). Version 1.7.5 requires **Windows 10 or 11, x64**.
 
-1. Under **Assets**, download `zapret2-v1.7.1-windows-x64-setup.exe` or `zapret2-v1.7.1-windows-x64.zip`. Skip the **Source code** archives.
-2. Run the installer and approve the Windows prompt, or extract the archive into its own folder and run `zapret2.exe`. The WinDivert network driver requires administrator privileges.
+1. Under **Assets**, download `zapret2-v1.7.5-windows-x64-setup.exe`. The accompanying `.sha256` file contains its checksum. Source code archives are not installers.
+2. Fully exit the old version via the tray before upgrading, run the installer and approve the Windows prompt. The WinDivert network driver requires administrator privileges.
 3. On **Home**, choose **YouTube**, **Discord & games** or **Everything at once**. If you already have a preset selected, press the round start button.
 4. Click **Check now**, then try the feature you need. Play a YouTube video and skip ahead, or join a Discord voice channel and check that you can hear each other.
 
@@ -67,7 +76,7 @@ To **stop the bypass**, press the round button again. Closing the window hides i
 | Discord text chat works but voice fails | Test audio in both directions in the same channel. Note the step where the connection fails. |
 | The app reports a conflict or fails to start a preset | Open **Diagnostics & Logs** and save the first startup error. Check whether another copy of zapret or GoodbyeDPI is running. |
 | A preset that worked yesterday stopped working | Repeat the check on the same network. Run automatic selection and compare the results before and after switching presets. |
-| I can't find the Telegram tab | In 1.7.0, open **Telegram** or press `Ctrl+4`. |
+| I can't find the Telegram tab | Open **Telegram** in the sidebar or press `Ctrl+4`. |
 
 If the issue persists, [file a report](https://github.com/xrerobus/zapret2-tailscale/issues/new/choose). Please include your app and Windows versions, provider, built-in preset name and what happened after a restart. “YouTube thumbnails load and playback starts, but skipping ahead leaves the player buffering” gives me much more to work with than “nothing works.”
 
