@@ -13,13 +13,13 @@ const errorCode = compile('src/utils/error.ts');
 const cycleCode = compile('src/utils/watchdog.ts');
 // Exercise the actual modal's pure screening rules, without loading React.
 const screenSource = ts.createSourceFile('AutoTuneModal.tsx', read('src/components/AutoTuneModal.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const screenFunctions = ['shortlist','extraFailures','summarizeFinal','keepWorking','finalIds', 'rankTrials', 'combineTrials', 'screenStatusRank', 'compareScreenResults', 'measured', 'isViableScreen', 'selectFinalists',
+const screenFunctions = ['mediaPassed','recommendable','shortlist','extraFailures','summarizeFinal','keepWorking','finalIds', 'rankTrials', 'combineTrials', 'screenStatusRank', 'compareScreenResults', 'measured', 'isViableScreen', 'selectFinalists',
   'statusScore', 'probeGoalScore', 'confirmsGoal', 'compareGoalResults', 'duoCandidates'];
 const screenDeclarations = screenSource.statements.filter(node => ts.isFunctionDeclaration(node) && screenFunctions.includes(node.name?.text));
 assert.equal(screenDeclarations.length, screenFunctions.length);
 const screenModule = { exports: {} };
 vm.runInNewContext(ts.transpileModule(screenDeclarations.map(node => node.getText(screenSource)).join('\n')
-  + '\nObject.assign(exports, { shortlist, extraFailures, summarizeFinal, keepWorking, finalIds, rankTrials, combineTrials, selectFinalists, probeGoalScore, confirmsGoal, compareGoalResults, duoCandidates });', {
+  + '\nObject.assign(exports, { mediaPassed, recommendable, shortlist, extraFailures, summarizeFinal, keepWorking, finalIds, rankTrials, combineTrials, selectFinalists, probeGoalScore, confirmsGoal, compareGoalResults, duoCandidates });', {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports: screenModule.exports, AUTO_TUNE_FINALIST_LIMIT: 8, AUTO_TUNE_DEFAULT_GOAL: 'all' });
 
@@ -212,6 +212,11 @@ await check('duo: only complementary, measured templates can be paired', () => {
   assert.deepEqual(pairs(yt,{...ds,error:'ENGINE_CHANGED'}), []);
   assert.equal(goals.duoCandidates([yt,{...ds,discord_status:'blocked'}],[ds]).length,0);
   assert.equal(goals.duoCandidates([yt],[ds]).length,1);
+  assert.deepEqual(pairs({...yt,youtube_ms:null},ds),[],'missing latency is not a measured donor');
+  assert.deepEqual(pairs(yt,{...ds,voice_ms:null}),[],'missing CDN latency is not a measured base');
+  const poorCdn={...ds,discord_ms:10,voice_ms:200};
+  const balanced={...ds,strategy_id:'kinlay0-exp3',discord_ms:45,voice_ms:50};
+  assert.equal(pairs(yt,poorCdn,balanced)[0],'duo:kinlay0-exp1:kinlay0-exp3','consider both Discord HTTP timings');
 });
 const matrix = [
   probe('youtube-only', 'operational', 'blocked'),
@@ -309,9 +314,34 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
   const recent=['kinlay0-exp1','flowseal-alt'];
   const outcomes = {'kinlay0-exp1':['operational','operational','operational']};
   const model = fixture({installed, outcomes});
+  const diagnostics=[];
+  const ratings={};
+  let mix=false;
+  let media;
+  let manualVoice=false;
+  let dropDiagnostics=false;
+  let forcedError=false;
+  const expectedErrors=[];
   const network = {id:'lan-A', selection_token:'verified'};
   const invoke = async (command, args) => {
-    if (command === 'finalist_diagnostics') return {gateway_ms:30,udp_received:5,video_attempted:false,video_mbps:null};
+    if(command==='compatible_duos'){
+      if(args.distinct){assert.equal(args.distinct,true);return args.ids.slice(0,3);}
+      return args.ids;
+    }
+    if(command==='probe_strategy' && forcedError){forcedError=false;throw new Error('NETWORK_CHANGED');}
+    if(command==='check_media'){
+      assert.match(args.requestId,/^[a-z0-9]+-[a-z0-9]+$/);
+      assert.equal(model.snapshot().active_strategy,args.strategyId);
+      assert.equal(args.networkId,'lan-A');
+      assert.equal(args.chrome,true);
+      assert.equal(args.goal,manualVoice?'all':'youtube');
+      return media;
+    }
+    if (command === 'finalist_diagnostics') {
+      diagnostics.push(args);
+      if(dropDiagnostics)return null;
+      return {gateway_ms:30,udp_received:5,video_attempted:false,video_mbps:null};
+    }
     if (command !== 'remember_network_selection') return model.invoke(command,args);
     assert.equal(model.snapshot().active_strategy, 'current');
     saved.push({...args});
@@ -320,13 +350,13 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText;
   vm.runInNewContext(mod, {
-    exports: ui.exports, console, setTimeout, localStorage: {getItem: () => 'off'},
+    exports: ui.exports, console:{...console,error:(...args)=>{if(args[0]==='Probe error:'&&String(args[1]).includes('NETWORK_CHANGED'))expectedErrors.push(String(args[1]));else console.error(...args)}}, setTimeout, localStorage: {getItem: () => mix?'on':'off'},
     require(name) {
       if (name === 'react') return {default:react, ...react};
-      if (name === '../i18n') return {useI18n: () => ({t:{diagnostics:{}}, language:'ru'})};
+      if (name === '../i18n') return {useI18n: () => ({t:{diagnostics:{},network:{changed:'NETWORK_CHANGED'},adminGate:{message:'ADMIN_REQUIRED'}}, language:'ru'})};
       if (name === '../utils/tuneMemory') return {
-        read:(key,fallback)=>key==='mode'?runMode:key==='pair'?recent:fallback,
-        preferences:()=>({favorites:[],history:[{mode:'full',ids:recent}],ratings:{}}),change(){},ordered:ids=>ids,
+        read:(key,fallback)=>key==='mode'?runMode:key==='pair'?recent:key==='mediaCheck'?media!==undefined:key==='manualVoice'?manualVoice:fallback,
+        preferences:()=>({favorites:[],history:[{mode:'full',ids:recent}],ratings}),change(){},ordered:ids=>ids,
       };
       if (name === '../utils/network') return {readNetwork: async () => network, preferCandidate: ids => ids};
       if (name === '../utils/watchdog') return model.api;
@@ -347,6 +377,8 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
   const counts=[...installed,"current"].map(id=>model.probes.filter(x=>x===id).length);
   assert(counts.every(n=>n===2||n===7));
   assert.equal(counts.filter(n=>n===7).length,5);
+  assert.equal(diagnostics.length,25);
+  assert.equal(diagnostics.filter(x=>x.withVideo).length,5);
   assert.equal(model.probes.filter(x=>x==='kinlay0-exp1').length,7);
   assert.equal(model.snapshot().active_strategy, 'current');
   assert.equal(model.api.isProbeCycleRunning(), false);
@@ -371,6 +403,73 @@ await check('manual full search repeats EXP1 beyond the first eight and restores
   await again('recent');
   assert(model.probes.includes('tspu-max'));
   assert.equal(saved[0].stable,'tspu-max');
+  mix=true;
+  delete outcomes['tspu-max'];
+  outcomes['kinlay0-exp1']=['operational','blocked','blocked'];
+  const recipes=['kinlay0-exp2','kinlay0-exp3'].map(id=>{
+    outcomes[id]=['blocked','operational','operational'];
+    const recipe='duo:kinlay0-exp1:'+id;
+    outcomes[recipe]=['operational','operational','operational'];
+    return recipe;
+  });
+  await again('full');
+  for(const id of recipes)assert.equal(model.probes.filter(x=>x===id).length,7);
+  assert.equal(saved.length,0,'HTTP success alone must not promote a pair');
+  ratings[recipes[0]]='discord';
+  ratings[recipes[1]]='good';
+  await again('full');
+  assert.equal(saved[0].stable,recipes[1]);
+  recent.splice(0,recent.length,saved[0].stable);
+  await again('recent');
+  assert.equal(saved[0].stable,recent[0]);
+  assert(model.probes.every(id=>id==='current'||id===recent[0]));
+  mix=false;
+  await again('full');
+  assert(!model.probes.some(id=>id.startsWith('duo:')));
+  outcomes['kinlay0-exp1']=['operational','operational','operational'];
+  outcomes['kinlay0-exp2']=['operational','operational','operational'];
+  media={video:'played',voice:'off'};
+  await again('full');
+  assert.equal(saved.length,1);
+  media={video:'unknown',voice:'off'};
+  await again('full');
+  assert.equal(saved.length,0);
+  manualVoice=true;
+  for(media of [null,{video:'failed',voice:'both'},{video:'played',voice:'oneway'},{video:'unknown',voice:'unknown'},
+    {video:'played',voice:'both',loss:8},{video:'played',voice:'both',jitter:95},{video:'played',voice:'both',ping:220}]){
+    await again('full');
+    assert.equal(saved.length,0);
+  }
+  media={video:'played',voice:'both',ping:31,loss:null,jitter:null};
+  await again('full');
+  assert.equal(saved.length,1);
+  dropDiagnostics=true;
+  await again('full');
+  assert.equal(saved.length,0,'missing diagnostic replies must never produce a persisted winner');
+  dropDiagnostics=false;
+  forcedError=true;
+  model.probes.length=0;saved.length=0;
+  await ui.exports.useAutoTune({onError:e=>{if(e)errors.push(e)}}).startAutoTune();
+  assert.deepEqual(errors,['NETWORK_CHANGED']);
+  assert.deepEqual(expectedErrors,['Error: NETWORK_CHANGED']);
+  assert.equal(model.probes.length,0,'rejected network-change IPC must halt before the next candidate');
+  assert.equal(saved.length,0);
+  assert.equal(model.snapshot().active_strategy,'current');
+  assert.equal(model.api.isProbeCycleRunning(),false);
+});
+await check('a finalist must have all diagnostics and honest media statistics',()=>{
+  const rows=Array.from({length:5},()=>probe('a','operational','operational','operational',[100,100,30]));
+  const valid={gateway_ms:30,udp_received:5,video_attempted:false,video_mbps:null};
+  const incomplete=goals.summarizeFinal(rows,'all',Array(4).fill(valid));
+  assert.equal(goals.extraFailures(incomplete,'all'),1);
+  assert.equal(goals.recommendable(incomplete,'all',{}),false);
+  const complete=goals.summarizeFinal(rows,'all',Array(5).fill(valid));
+  assert.equal(goals.recommendable(complete,'all',{}),true);
+  assert.equal(goals.mediaPassed({video:'played',voice:'both',ping:null,loss:null,jitter:null},'all'),true);
+  for(const metric of [{ping:-1},{loss:NaN},{jitter:Infinity},{loss:6}]){
+    assert.equal(goals.mediaPassed({video:'played',voice:'both',...metric},'all'),false);
+  }
+  assert.equal(goals.mediaPassed(null,'all'),false);
 });
 await check('a lost CDN answer keeps the other fourteen timings and prevents a perfect result',()=>{
   const data=Array.from({length:5},()=>probe('a','operational','operational','operational',[100,100,30]));
@@ -393,5 +492,36 @@ await check('watchdog rollback requires two confirmed failures and respects inte
   let calls=0;
   assert.equal(await run([report(false),report(false)],()=>++calls===4),'cancel');
   assert.equal(await run([{youtube:{status:'blocked'},discord:{status:'blocked'}}]),'cancel');
+});
+await check('invalid stored settings cannot break tuning',()=>{
+  const data={mode:'unknown',pair:[null,1],skipVideo:'false','n.all':{history:[null,{}],favorites:5,pin:[],ratings:null},'n.quality':[null,{score:500,at:1}]};
+  const exports={};
+  vm.runInNewContext(ts.transpileModule(read('src/utils/tuneMemory.ts'),{
+    compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
+  }).outputText,{exports,localStorage:{getItem:key=>JSON.stringify(data[key.slice(8)])}});
+  assert.deepEqual(exports.preferences('n','all'),exports.empty());
+  for(const [key,fallback] of Object.entries({mode:'full',pair:[],skipVideo:false,'n.quality':[]})){
+    assert.equal(JSON.stringify(exports.read(key,fallback)),JSON.stringify(fallback));
+  }
+});
+await check('VPN options preserve paths and reject invalid worker counts and timeouts',()=>{
+  const exports={},auto={};
+  vm.runInNewContext(ts.transpileModule(read('src/utils/vpnAutoTune.ts'),{
+    compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
+  }).outputText,{exports:auto,URL});
+  const saved={apps:{mode:'only',selected:['app.exe','APP.exe','blocked.exe',null],blocked:['BLOCKED.exe','blocked.exe','']},probe:{kind:'HEAD',url:'file:///blocked',count:0,timeout:80}};
+  vm.runInNewContext(ts.transpileModule(read('src/components/views/VpnOptions.tsx'),{
+    compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
+  }).outputText,{exports,URL,require:name=>name==='../../utils/vpnAutoTune'?auto:{},localStorage:{getItem:()=>JSON.stringify(saved)}});
+  const {apps,probe}=exports.loadOptions();
+  assert.equal(apps.mode,'only');
+  assert.equal(apps.selected.length,1);
+  assert.equal(apps.blocked.length,1);
+  assert.equal(apps.blocked[0],'BLOCKED.exe');
+  assert.equal(apps.selected[0],'app.exe');
+  assert.equal(probe.url,exports.defaults.probe.url);
+  assert.equal(probe.kind,'HEAD');
+  assert.equal(probe.count,exports.defaults.probe.count);
+  assert.equal(probe.timeout,exports.defaults.probe.timeout);
 });
 console.log(checked+' auto-tune checks passed');

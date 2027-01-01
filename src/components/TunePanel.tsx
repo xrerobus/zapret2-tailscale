@@ -47,6 +47,14 @@ export function TunePanel({goal,disabled,onStart}:{goal:string;disabled?:boolean
    </select>
    <label><input type="checkbox" checked={read('skipVideo',false)} onChange={e=>write('skipVideo',e.target.checked)}/> {l[15]}</label>
   </div>
+  {mode!=='quick' && goal!=='discord' && <label className="block">
+    <input type="checkbox" checked={read('mediaCheck',true)} onChange={e=>write('mediaCheck',e.target.checked)}/> {({ru:'Автоматически проверить видео YouTube с перемоткой у лидера',uk:'Автоматично перевірити відео YouTube з перемотуванням у лідера',en:'Automatically test YouTube playback and seeking for the leader'})[language]}
+  </label>}
+  {mode!=='quick' && goal!=='youtube' && <label className="block">
+    <input type="checkbox" checked={read('manualVoice',false)} onChange={e=>write('manualVoice',e.target.checked)}/> {({ru:'Дополнительно подтвердить звук Discord вручную (до 3 минут)',uk:'Додатково підтвердити звук Discord вручну (до 3 хвилин)',en:'Also confirm Discord audio manually (up to 3 minutes)'})[language]}
+  </label>}
+  {mode!=='quick' && ((goal!=='discord'&&read('mediaCheck',true))||(goal!=='youtube'&&read('manualVoice',false))) && /Windows/i.test(navigator.userAgent) &&
+    <label className="block"><input type="checkbox" checked={read('mediaChrome',true)} onChange={e=>write('mediaChrome',e.target.checked)}/> {({ru:'Использовать Google Chrome, если установлен',uk:'Використовувати Google Chrome, якщо встановлено',en:'Prefer Google Chrome when installed'})[language]}</label>}
   {!read('skipVideo',false) && mode!=='quick' && goal!=='discord' && <p className="text-ink4">
     {{ru:'Если YouTube не выдаст ссылку на сегмент, измерим скорость на Cloudflare отдельно (512 КиБ).',uk:'Якщо YouTube не надасть посилання на сегмент, окремо перевіримо Cloudflare (512 КіБ).',en:'If no YouTube segment URL is available, a separate Cloudflare test downloads 512 KiB.'}[language]}
   </p>}
@@ -68,6 +76,10 @@ export function TunePanel({goal,disabled,onStart}:{goal:string;disabled?:boolean
       <button className={control} disabled={!id||!onStart} onClick={()=>onStart?.(id)}>{l[6]}</button></div>
     })}
     <div className="flex items-center gap-2 my-2">{l[10]} {choose(p.pin,l[10],pin=>change(net,goal,{pin}))}</div>
+    {p.lastPair && !p.favorites.includes(p.lastPair) && <div className="mt-2">
+      {({ru:'Последняя выбранная пара',uk:'Остання вибрана пара',en:'Last selected pair'})[language]} · {p.lastPair.split(':').slice(1).map(name).join(' + ')}
+      <RatePreset net={net} goal={goal} id={p.lastPair}/>
+    </div>}
     {p.favorites.map(id=><div key={id} className="mt-2">{name(id)}<RatePreset net={net} goal={goal} id={id}/></div>)}
     <h4 className="mt-3 text-ink2">{l[7]}</h4>
     <div className="grid grid-cols-12 gap-1 my-2" role="img" aria-label={l[7]}>

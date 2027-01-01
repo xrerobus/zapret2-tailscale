@@ -365,6 +365,7 @@ fn record_winners(
     }
 }
 
+#[derive(Clone)]
 pub struct Verification {
     id: String,
     signature: String,

@@ -339,8 +339,8 @@ pub async fn list_strategies() -> Result<Vec<LuaStrategy>, String> {
 }
 
 #[tauri::command]
-pub fn compatible_duos(ids: Vec<String>) -> Vec<String> {
-    ids.into_iter().take(676).filter(|id| crate::engine::duo::pair(id).is_some()).take(3).collect()
+pub fn compatible_duos(ids: Vec<String>, distinct: Option<bool>) -> Vec<String> {
+    crate::engine::duo::compatible(ids, distinct.unwrap_or(false))
 }
 
 /// Lightweight heartbeat response: supervisor state + elevation only.
@@ -1116,6 +1116,49 @@ pub(crate) async fn live_probe_status(backend: &crate::svc_client::SupervisorBac
         SupervisorBackend::Local(s) => Ok(s.get_status()),
         SupervisorBackend::Remote(c) => c.get_status().await.map_err(|e| format!("SVC_UNREACHABLE: {e}")),
     }
+}
+
+#[tauri::command]
+pub fn cancel_media(request_id: String) -> Result<(), String> {
+    crate::media_check::cancel(&request_id)
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "read-only check of the running desktop service"]
+async fn verify_live_exp1() {
+    let client = crate::svc_client::SvcClient::connect().await.unwrap();
+    let status = client.get_status().await.unwrap();
+    let pid = matching_pid(&status, "kinlay0-exp1").unwrap();
+    println!("EXP1 active: {pid}");
+}
+
+#[tauri::command]
+pub async fn check_media(
+    strategy_id: String, pid: u32, goal: String, network_id: Option<String>, chrome: Option<bool>,
+    request_id: String, state: State<'_, AppState>,
+) -> Result<Option<crate::media_check::MediaResult>, String> {
+    if !crate::media_check::valid_request_id(&request_id) { return Err("invalid media request".into()); }
+    if crate::media_check::cancelled(&request_id) { return Ok(None); }
+    let _guard = state.strategy_probe_lock.try_lock().map_err(|_| "PROBE_BUSY")?;
+    let net = crate::network::begin(network_id).await?;
+    let backend = state.backend.read().clone();
+    probe_engine_state(&backend, &strategy_id, pid).await?;
+    let check = crate::media_check::check(&goal, chrome.unwrap_or(false), &request_id);
+    tokio::pin!(check);
+    let result = loop {
+        tokio::select! {
+            value = &mut check => break value?,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                probe_engine_state(&backend, &strategy_id, pid).await?;
+                crate::network::finish(net.clone(), None).await?;
+            }
+        }
+    };
+    if crate::media_check::cancelled(&request_id) { return Ok(None); }
+    probe_engine_state(&backend, &strategy_id, pid).await?;
+    crate::network::finish(net, None).await?;
+    Ok(result)
 }
 
 #[tauri::command]

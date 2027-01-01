@@ -55,6 +55,11 @@ let started = 0;
 let simulatedPid = 1000;
 let engineRevision = 0;
 let autostart = false;
+const previewVpnProfiles = [{uid:'demo1',revision:'demo1-rev',kind:'VLESS',name:'Demo · Helsinki'},{uid:'demo2',revision:'demo2-rev',kind:'AWG',name:'Demo · Berlin'}];
+let previewVpnActive:number|null=null,previewVpnTun=false;
+const cancelledVpnScans=new Set<string>();
+const demoWarp={state:'stopped',mode:'socks5',registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080,pid:null as number|null,uptime_secs:0,proxy:null as string|null,warp:null as string|null,transport:null as string|null,last_error:null,exit_node_active:false,paused_engine:false};
+let previewWarpRevision=0;
 const previewNetwork: NetworkContext = {
   id: 'demo-network', selection_token:'demo', kind: 'wifi', metered: false, economy_mode: 'auto', economy: false,
   label: '', preferred_strategy: null, preferred_strategies: {}, verified_at: null,
@@ -96,8 +101,8 @@ function verifyExpected(expected: EngineSnapshot) {
   }
 }
 
-function changeEngine(id: string | null) {
-  if (active === id) return;
+function changeEngine(id: string | null, force=false) {
+  if (active === id && !force) return;
   active = id;
   measured.clear();
   started = epoch();
@@ -111,7 +116,7 @@ async function simulateProbe(id: string, screenOnly: boolean, reuseRunning: bool
   if (index < 0) throw new Error('Неизвестная стратегия в демо');
   if (reuseRunning) {
     if (active !== id) throw new Error('ENGINE_CHANGED');
-  } else changeEngine(id);
+  } else changeEngine(id,true);
   const pid = simulatedPid;
   await new Promise(resolve => setTimeout(resolve, screenOnly ? 70 : 200));
   const sameRun = active === id && simulatedPid === pid;
@@ -181,6 +186,12 @@ mockIPC(async (command, payload) => {
     case 'set_autostart_status': return autostart = Boolean(args?.enable);
     case 'finalist_diagnostics': return {gateway_ms:45,udp_received:5,video_attempted:false,video_mbps:null};
     case 'compatible_duos': return [];
+    case 'check_media': {
+      const goal=String(args?.goal);
+      await new Promise(resolve=>setTimeout(resolve,150));
+      return {video:goal==='discord'?'off':'played',voice:goal==='youtube'?'off':'both',startup_ms:goal==='discord'?null:750,stalls:0,ping:goal==='youtube'?null:42,loss:null,jitter:null};
+    }
+    case 'cancel_media': return;
     case 'remember_network_selection': {
       const goal=String(args?.goal);
       previewNetwork.preferred_strategies={...previewNetwork.preferred_strategies,
@@ -218,9 +229,43 @@ mockIPC(async (command, payload) => {
       return through;
     }
     case 'list_strategies': return strategies;
-    case 'vpn_status': return {profiles:[{uid:'demo1',kind:'VLESS',name:'Demo · Helsinki'},{uid:'demo2',kind:'AWG',name:'Demo · Berlin'}],active:null,tun:false,port:null,domains:[],processes:[]};
+    case 'vpn_status': return {profiles:previewVpnProfiles,active:previewVpnActive,tun:previewVpnTun,protected:false,port:previewVpnActive===null?null:2080,domains:[],processes:[]};
+    case 'vpn_ping': {
+      const p=previewVpnProfiles[Number(args?.id)];
+      const run=String(args?.runId??'');
+      if(!p||(args?.expectedRevision&&args.expectedRevision!==p.revision))throw new Error('VPN profile changed');
+      await new Promise(resolve=>setTimeout(resolve,90));
+      if(cancelledVpnScans.has(run))throw new Error('VPN scan cancelled');
+      return Number(args?.id)===0?36:78;
+    }
+    case 'vpn_cancel_scan': {
+      cancelledVpnScans.add(String(args?.runId));
+      if(cancelledVpnScans.size>64)cancelledVpnScans.delete(cancelledVpnScans.values().next().value!);
+      return;
+    }
+    case 'vpn_connect': {
+      const p=previewVpnProfiles[Number(args?.id)];
+      if(!p||(args?.expectedRevision&&args.expectedRevision!==p.revision))throw new Error('VPN profile changed');
+      previewVpnActive=Number(args?.id);previewVpnTun=Boolean(args?.tun);return;
+    }
+    case 'vpn_stop': previewVpnActive=null;previewVpnTun=false;return;
+    case 'vpn_traffic': return {};
     case 'vpn_totals': return null;
-    case 'warp_usque_status': return {state:'stopped',mode:'socks5',registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080};
+    case 'warp_usque_status': case 'warp_usque_refresh_trace': return {...demoWarp};
+    case 'warp_usque_register': case 'warp_usque_enroll': demoWarp.registered=true;return {...demoWarp};
+    case 'warp_usque_set_mode': demoWarp.mode=String(args?.mode);return {...demoWarp};
+    case 'warp_usque_set_ports': demoWarp.socks_port=Number(args?.socksPort);demoWarp.http_port=Number(args?.httpPort);return {...demoWarp};
+    case 'warp_usque_start': {
+      if(!demoWarp.registered)throw new Error('Demo WARP not registered');
+      const revision=++previewWarpRevision;
+      demoWarp.state='starting';
+      await new Promise(resolve=>setTimeout(resolve,200));
+      if(revision!==previewWarpRevision)return {...demoWarp};
+      demoWarp.state='running';demoWarp.transport='h2';demoWarp.warp='on';demoWarp.pid=1234;
+      demoWarp.proxy=demoWarp.mode==='tun'?null:'127.0.0.1:'+(demoWarp.mode==='http'?demoWarp.http_port:demoWarp.socks_port);
+      return {...demoWarp};
+    }
+    case 'warp_usque_stop': ++previewWarpRevision;demoWarp.state='stopped';demoWarp.transport=demoWarp.warp=demoWarp.proxy=demoWarp.pid=null;return {...demoWarp};
     case 'exit_diagnostics': return [true,false,true];
     case 'list_domain_files': case 'read_domain_list': return [];
     case 'get_app_split_config': return { mode: 'disabled', apps: [] };

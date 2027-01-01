@@ -2385,15 +2385,12 @@ pub fn blob_file(name: &str) -> Option<&'static str> {
 /// the desync table under this name at runtime, with the chain's
 /// fallback blob if the clone fails. Desync chains reference it
 /// as `blob=ch_clone`, but nothing is registered for it.
-/// Test-only: the shape test consults it when checking blob
-/// registration completeness.
-#[cfg(test)]
+/// The combiner and tests use this when selecting file-backed payloads.
 pub const RUNTIME_BLOBS: &[&str] = &[
     "ch_clone",
 ];
 
 /// Whether `name` is a runtime-filled blob (see RUNTIME_BLOBS).
-#[cfg(test)]
 pub fn is_runtime_blob(name: &str) -> bool {
     RUNTIME_BLOBS.contains(&name)
 }

@@ -1,3 +1,4 @@
+use crate::engine::tunnel_guard::{acquire_warp, WarpTransport};
 use crate::{
     commands::{ensure_not_exiting, AppState},
     engine::managed::ManagedSidecar,
@@ -6,7 +7,8 @@ use crate::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
-    path::PathBuf,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,10 @@ struct Inner {
     started: Option<Instant>,
     last_error: Option<String>,
     warp: Option<String>,
+    verified_at: Option<Instant>,
+    generation: u64,
+    start_request: Option<String>,
+    transport: Option<WarpTransport>,
 }
 /// Snapshot for the WARP tab.
 #[derive(Clone, Serialize)]
@@ -69,6 +75,7 @@ pub struct WarpStatusView {
     pub proxy: Option<String>,
     /// `warp=` value from the trace check: on | off | unverified | None.
     pub warp: Option<String>,
+    pub transport: Option<String>,
     pub last_error: Option<String>,
     pub exit_node_active: bool,
     pub paused_engine: bool,
@@ -89,22 +96,53 @@ pub fn warp_dir() -> PathBuf {
     dir
 }
 
-fn endpoint_v4() -> Option<String> {
-    let raw = std::fs::read_to_string(warp_dir().join("config.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let ip = value
-        .get("endpoint_v4")?
-        .as_str()?
-        .parse::<std::net::Ipv4Addr>()
-        .ok()?;
-    Some(ip.to_string())
+fn endpoint_v4(value: &serde_json::Value, transport: WarpTransport) -> Option<Ipv4Addr> {
+    let ip = match transport {
+        WarpTransport::Quic => value.get("endpoint_v4")?.as_str()?,
+        // usque v5 documents this fallback only for an absent/empty H2 endpoint.
+        WarpTransport::Http2 => match value.get("endpoint_h2_v4") {
+            None => "162.159.198.2",
+            Some(v) => match v.as_str()? {
+                "" => "162.159.198.2",
+                ip => ip,
+            },
+        },
+    }
+    .parse::<Ipv4Addr>()
+    .ok()?;
+    (!ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_link_local())
+    .then_some(ip)
 }
 
-fn trace_warp(text: &str) -> String {
-    match text.lines().find_map(|line| line.strip_prefix("warp=")) {
-        Some("on" | "plus") => "on".into(),
-        Some(_) => "off".into(),
-        None => "unverified".into(),
+fn valid_warp_config(v: &serde_json::Value) -> bool {
+    valid_masque(v)
+        && endpoint_v4(v, WarpTransport::Quic).is_some()
+        && v["endpoint_pub_key"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        && v["ipv4"]
+            .as_str()
+            .is_some_and(|s| s.parse::<Ipv4Addr>().is_ok())
+        && v["ipv6"]
+            .as_str()
+            .is_some_and(|s| s.parse::<Ipv6Addr>().is_ok())
+}
+
+pub(crate) fn trace_warp(text: &str) -> String {
+    let mut fields = text.lines().filter_map(|line| line.strip_prefix("warp="));
+    let state = match fields.next() {
+        Some("on" | "plus") => "on",
+        Some("off") => "off",
+        _ => "unverified",
+    };
+    if fields.next().is_some() {
+        "unverified".into()
+    } else {
+        state.into()
     }
 }
 
@@ -112,19 +150,29 @@ async fn trace(proxy: Option<&str>) -> String {
     let client = async {
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
-            .redirect(reqwest::redirect::Policy::none());
-        builder = match proxy {
-            Some(url) => builder.proxy(reqwest::Proxy::all(url).ok()?),
-            None => builder.no_proxy(),
-        };
-        let response = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(url) = proxy {
+            builder = builder.proxy(reqwest::Proxy::all(url).ok()?);
+        }
+        let mut response = builder
             .build()
             .ok()?
             .get("https://www.cloudflare.com/cdn-cgi/trace")
             .send()
             .await
             .ok()?;
-        Some(response.text().await.ok()?)
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > 16 * 1024 {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).ok()
     };
     match tokio::time::timeout(Duration::from_secs(8), client).await {
         Ok(Some(text)) => trace_warp(&text),
@@ -135,13 +183,22 @@ async fn trace(proxy: Option<&str>) -> String {
 pub struct WarpUsqueManager {
     inner: Mutex<Inner>,
     op: tokio::sync::Mutex<()>,
+    trace_op: tokio::sync::Mutex<()>,
+    cancelled: Mutex<std::collections::VecDeque<String>>,
 }
 impl WarpUsqueManager {
     pub fn new() -> Self {
-        let prefs = std::fs::read_to_string(warp_dir().join("prefs.json"))
+        let mut prefs = std::fs::read_to_string(warp_dir().join("prefs.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<WarpPrefs>(&s).ok())
             .unwrap_or_default();
+        // Recover invalid persisted ports individually, preserving the selected mode.
+        if prefs.socks_port < 1024 {
+            prefs.socks_port = default_socks_port();
+        }
+        if prefs.http_port < 1024 {
+            prefs.http_port = default_http_port();
+        }
         Self {
             inner: Mutex::new(Inner {
                 prefs,
@@ -150,11 +207,59 @@ impl WarpUsqueManager {
                 started: None,
                 last_error: None,
                 warp: None,
+                verified_at: None,
+                generation: 0,
+                start_request: None,
+                transport: None,
             }),
             op: tokio::sync::Mutex::new(()),
+            trace_op: tokio::sync::Mutex::new(()),
+            cancelled: Mutex::new(std::collections::VecDeque::new()),
         }
     }
-    pub fn reset(&self)->Result<(),String>{let mut inner=self.inner.lock();if inner.session.is_some(){return Err("Отключите WARP".into())}for name in ["config.json","pending.json","prefs.json","prefs.tmp"]{let path=warp_dir().join(name);if path.exists(){std::fs::remove_file(path).map_err(|e|e.to_string())?;}}inner.prefs=WarpPrefs::default();inner.warp=None;inner.last_error=None;Ok(())}
+    pub fn reset(&self) -> Result<(), String> {
+        let _op = self.op.try_lock().map_err(|_| "WARP занят")?;
+        let mut inner = self.inner.lock();
+        if inner.session.is_some() {
+            return Err("Отключите WARP".into());
+        }
+        for name in ["config.json", "pending.json", "prefs.json", "prefs.tmp"] {
+            let path = warp_dir().join(name);
+            if path.exists() {
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        inner.prefs = WarpPrefs::default();
+        inner.warp = None;
+        inner.verified_at = None;
+        inner.transport = None;
+        inner.start_request = None;
+        inner.last_error = None;
+        Ok(())
+    }
+    fn cancel_start(&self, id: &str) -> Result<(), String> {
+        if !valid_request_id(id) {
+            return Err("Неверный идентификатор WARP".into());
+        }
+        let mut ids = self.cancelled.lock();
+        if !ids.iter().any(|old| old == id) {
+            if ids.len() >= 64 {
+                ids.pop_front();
+            }
+            ids.push_back(id.to_owned());
+        }
+        Ok(())
+    }
+    fn is_cancelled(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| self.cancelled.lock().iter().any(|old| old == id))
+    }
+    fn check_cancelled(&self, id: Option<&str>) -> Result<(), String> {
+        if self.is_cancelled(id) {
+            Err("Запуск WARP отменён".into())
+        } else {
+            Ok(())
+        }
+    }
     fn config_path(&self) -> PathBuf {
         warp_dir().join("config.json")
     }
@@ -165,7 +270,7 @@ impl WarpUsqueManager {
             && std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .map(|v| valid_masque(&v))
+                .map(|v| valid_warp_config(&v))
                 .unwrap_or(false)
     }
 
@@ -225,6 +330,16 @@ impl WarpUsqueManager {
             return Err("config.json уже существует".into());
         }
         let tmp = warp_dir().join("pending.json");
+        // A byte-identical copy left before enrollment cannot contain new credentials.
+        if renew
+            && tmp.exists()
+            && std::fs::read(&tmp)
+                .ok()
+                .zip(std::fs::read(&config).ok())
+                .is_some_and(|(a, b)| a == b)
+        {
+            std::fs::remove_file(&tmp).map_err(|e| e.to_string())?;
+        }
         if tmp.exists() {
             return Err("Проверьте data/warp/pending.json после прерванной регистрации".into());
         }
@@ -249,15 +364,29 @@ impl WarpUsqueManager {
             }
             let raw = std::fs::read(&tmp).map_err(|e| e.to_string())?;
             let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| "Ошибка JSON")?;
-            if !valid_masque(&v) {
+            if !valid_warp_config(&v) {
                 return Err("Неполный конфиг usque".into());
             }
             std::fs::rename(&tmp, &config).map_err(|e| e.to_string())?;
             Ok("OK".into())
         }
         .await;
-        if result.is_err() && (!renew || std::fs::read(&tmp).ok() == std::fs::read(&config).ok()) {
-            let _ = std::fs::remove_file(tmp);
+        if result.is_err() {
+            let unchanged = renew
+                && std::fs::read(&tmp)
+                    .ok()
+                    .zip(std::fs::read(&config).ok())
+                    .is_some_and(|(a, b)| a == b);
+            let contains_keys = std::fs::read(&tmp)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|v| valid_warp_config(&v));
+            // Preserve a completed new config if remote success or rename is ambiguous.
+            if unchanged || !contains_keys {
+                let _ = std::fs::remove_file(tmp);
+            }
+        } else {
+            self.inner.lock().last_error = None;
         }
         result
     }
@@ -267,7 +396,11 @@ impl WarpUsqueManager {
         let registered = self.is_registered();
         let binary_present = binary("usque/usque.exe").is_some();
         let core_present = core().is_some();
-        if !running {
+        if !running
+            || inner
+                .verified_at
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(45))
+        {
             inner.warp = None;
         }
         let proxy = if !running {
@@ -305,6 +438,14 @@ impl WarpUsqueManager {
             uptime_secs: inner.started.map(|t| t.elapsed().as_secs()).unwrap_or(0),
             proxy,
             warp: inner.warp.clone(),
+            transport: inner.transport.map(|t| {
+                if t == WarpTransport::Quic {
+                    "HTTP/3 · QUIC"
+                } else {
+                    "HTTP/2 · TCP"
+                }
+                .to_owned()
+            }),
             last_error: inner.last_error.clone(),
             exit_node_active,
             paused_engine: inner
@@ -318,8 +459,16 @@ impl WarpUsqueManager {
     }
 
     pub async fn stop(&self) -> Option<Pause> {
-        let sess = self.inner.lock().session.take();
-        self.inner.lock().started = None;
+        let sess = {
+            let mut inner = self.inner.lock();
+            inner.started = None;
+            inner.warp = None;
+            inner.verified_at = None;
+            inner.transport = None;
+            inner.start_request = None;
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.session.take()
+        };
         if let Some(ss) = sess {
             ss.stop().await
         } else {
@@ -335,23 +484,22 @@ impl WarpUsqueManager {
             .is_some_and(Session::dead);
         if died || (self.tun() && blocked(s).await) {
             let proxy = !self.tun();
-            let pause = self.stop().await;
-            if proxy {
-                let _ = reload_filter(s, rev, None).await;
-            }
-            self.inner.lock().last_error = Some(
-                if died {
-                    "Процесс WARP завершился"
-                } else {
-                    "TUN остановлен из-за Exit Node или недоступности службы"
-                }
-                .into(),
-            );
-            if let Some(p) = pause {
-                if let Err(e) = p.resume(s, *rev).await {
-                    self.inner.lock().last_error = Some(e)
-                }
-            }
+            let cause = if died {
+                "Процесс WARP завершился"
+            } else {
+                "TUN остановлен из-за Exit Node или недоступности службы"
+            };
+            let cleanup = if let Some(p) = self.stop().await {
+                p.resume(s, *rev).await
+            } else if proxy {
+                restore_proxy_filter(s, rev).await
+            } else {
+                Ok(())
+            };
+            self.inner.lock().last_error = Some(match cleanup {
+                Ok(()) => cause.to_owned(),
+                Err(error) => format!("{cause}; ошибка восстановления: {error}"),
+            });
         }
     }
 }
@@ -412,112 +560,405 @@ pub async fn warp_usque_set_ports(
     state.warp_usque.change(None, socks_port, http_port)
 }
 
+fn valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn proxy_url(mode: WarpMode, port: u16) -> String {
+    format!(
+        "{}://127.0.0.1:{port}",
+        if mode == WarpMode::Http {
+            "http"
+        } else {
+            "socks5h"
+        }
+    )
+}
+
+fn usque_args(mode: WarpMode, transport: WarpTransport, port: u16) -> Vec<String> {
+    let mut args = vec![
+        if mode == WarpMode::Http {
+            "http-proxy"
+        } else {
+            "socks"
+        }
+        .to_owned(),
+        "-b".into(),
+        "127.0.0.1".into(),
+        "-p".into(),
+        port.to_string(),
+        // Keep the endpoint and the WinDivert exclusion in agreement.
+        "-P".into(),
+        "443".into(),
+        "--always-reconnect".into(),
+    ];
+    if transport == WarpTransport::Http2 {
+        args.push("--http2".into());
+    }
+    args
+}
+
+async fn start_proxy(
+    ss: &mut Session,
+    path: &Path,
+    mode: WarpMode,
+    transport: WarpTransport,
+    port: u16,
+) -> Result<(), String> {
+    let exe = binary("usque/usque.exe").ok_or("Нет bin/usque/usque.exe")?;
+    let mut c = command(&exe);
+    c.arg("-c")
+        .arg(path)
+        .args(usque_args(mode, transport, port));
+    let mut child = launch(&mut c, &ss.job)?;
+    wait_ready(&mut child, port).await?;
+    ss.children.push(child);
+    ss.port = port;
+    Ok(())
+}
+
+async fn cancellable<T>(
+    w: &WarpUsqueManager,
+    request_id: Option<&str>,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    tokio::pin!(future);
+    loop {
+        w.check_cancelled(request_id)?;
+        tokio::select! {
+            result = &mut future => return Ok(result),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+}
+
+async fn verify_warp(
+    w: &WarpUsqueManager,
+    request_id: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<(), String> {
+    for attempt in 0..2 {
+        w.check_cancelled(request_id)?;
+        if cancellable(w, request_id, trace(proxy)).await? == "on" {
+            return w.check_cancelled(request_id);
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+    w.check_cancelled(request_id)?;
+    Err("Cloudflare trace не подтвердил warp=on".into())
+}
+
+/// Clean up an exclusion even after a failed restart. Never restart a
+/// custom/manual strategy or override a newly selected Exit Node.
+async fn restore_proxy_filter(s: &AppState, rev: &mut u32) -> Result<(), String> {
+    let before = snapshot(s).await?;
+    match reload_filter(s, rev, None).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if before.state == crate::engine::SupervisorState::Running && !before.active_custom_args
+            {
+                let current = snapshot(s).await?;
+                if matches!(
+                    current.state,
+                    crate::engine::SupervisorState::Stopped | crate::engine::SupervisorState::Error
+                ) && !current.exit_guard.exit_node_active
+                    && !current.exit_guard.paused
+                    && !current.exit_guard.resume_pending
+                    && current.exit_guard.last_error.is_none()
+                {
+                    if let Some(id) = before.active_strategy {
+                        let backend = s.backend.read().clone();
+                        return backend.start(Some(id), None).await.map_err(|restore| {
+                            format!("{error}; не удалось восстановить стратегию: {restore}")
+                        });
+                    }
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn cleanup_session(s: &AppState, rev: &mut u32, ss: Session) -> Result<(), String> {
+    if let Some(pause) = ss.stop().await {
+        pause.resume(s, *rev).await
+    } else {
+        // Session::stop has dropped the WARP lease. Rebuild the live filter
+        // without the exclusion before trying another transport.
+        restore_proxy_filter(s, rev).await
+    }
+}
+
+#[derive(Debug)]
+struct AttemptFailure {
+    error: String,
+    retry: bool,
+}
+impl AttemptFailure {
+    fn fatal(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            retry: false,
+        }
+    }
+    fn after_cleanup(error: String, cleanup: Result<(), String>, retry: bool) -> Self {
+        match cleanup {
+            Ok(()) => Self { error, retry },
+            Err(restore) => Self::fatal(format!("{error}; ошибка восстановления: {restore}")),
+        }
+    }
+}
+
+async fn start_attempt(
+    state: &AppState,
+    rev: &mut u32,
+    w: &WarpUsqueManager,
+    prefs: &WarpPrefs,
+    transport: WarpTransport,
+    ip: Ipv4Addr,
+    request_id: Option<&str>,
+) -> Result<Session, AttemptFailure> {
+    w.check_cancelled(request_id)
+        .map_err(AttemptFailure::fatal)?;
+    let tun = prefs.mode == WarpMode::Tun;
+    let port = available(match prefs.mode {
+        WarpMode::Tun => 0,
+        WarpMode::Http => prefs.http_port,
+        WarpMode::Socks5 => prefs.socks_port,
+    })
+    .map_err(AttemptFailure::fatal)?;
+    let mut ss = Session::new().map_err(AttemptFailure::fatal)?;
+    // Even for TUN, prove the local proxy works before pausing the engine
+    // or writing any routes. This lease excludes exactly the active endpoint.
+    ss.lease = Some(acquire_warp(ip, transport).map_err(|e| AttemptFailure::fatal(e.to_string()))?);
+    reload_filter(state, rev, Some(&mut ss))
+        .await
+        .map_err(AttemptFailure::fatal)?;
+    let local_result = async {
+        w.check_cancelled(request_id)?;
+        let path = w.config_path();
+        cancellable(
+            w,
+            request_id,
+            start_proxy(&mut ss, &path, prefs.mode, transport, port),
+        )
+        .await??;
+        verify_warp(w, request_id, Some(&proxy_url(prefs.mode, port))).await?;
+        if ss.dead() {
+            return Err("Процесс WARP завершился".into());
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = local_result {
+        let cleanup = cleanup_session(state, rev, ss).await;
+        return Err(AttemptFailure::after_cleanup(
+            error,
+            cleanup,
+            !w.is_cancelled(request_id),
+        ));
+    }
+    if tun {
+        // Do not retry a different transport after an actual TUN failure:
+        // roll back once and report the routing or privilege error instead.
+        let result = async {
+            w.check_cancelled(request_id)?;
+            let listener = available(0)?;
+            if listener == port {
+                return Err("Конфликт локальных портов. Повторите запуск".into());
+            }
+            ss.prepare_tun(state, rev).await?;
+            w.check_cancelled(request_id)?;
+            // This bypass is the transport selected above, never the H3 IP for H2.
+            let cfg = config(socks(port), true, listener, Some(ip), vec![], vec![]);
+            ss.sing(state, rev, cfg, true, listener).await?;
+            verify_warp(w, request_id, None).await?;
+            if ss.dead() || blocked(state).await {
+                return Err("TUN остановлен или заблокирован Exit Node".into());
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            let cleanup = cleanup_session(state, rev, ss).await;
+            return Err(AttemptFailure::after_cleanup(error, cleanup, false));
+        }
+    }
+    Ok(ss)
+}
+
+async fn connect_warp(
+    state: &AppState,
+    rev: &mut u32,
+    request_id: Option<&str>,
+) -> Result<(Session, WarpTransport), String> {
+    let w = &state.warp_usque;
+    w.check_cancelled(request_id)?;
+    if w.is_running() {
+        return Err("WARP уже запущен".into());
+    }
+    if binary("usque/usque.exe").is_none() {
+        return Err("Нет bin/usque/usque.exe".into());
+    }
+    let raw = std::fs::read(w.config_path()).map_err(|_| "Проверьте регистрацию WARP")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|_| "Повреждён config.json WARP")?;
+    if !valid_warp_config(&value) {
+        return Err("Неполный конфиг WARP; проверьте регистрацию".into());
+    }
+    let prefs = w.inner.lock().prefs.clone();
+    let tun = prefs.mode == WarpMode::Tun;
+    if (tun && (state.vpn.active() || blocked(state).await)) || state.vpn.tun() {
+        return Err("Конфликт VPN или Exit Node".into());
+    }
+    if tun && (core().is_none() || !crate::platform::privileges::is_elevated().unwrap_or(false)) {
+        return Err("TUN требует sing-box-lx и права администратора".into());
+    }
+    let mut errors = Vec::new();
+    for transport in [WarpTransport::Quic, WarpTransport::Http2] {
+        let label = if transport == WarpTransport::Quic {
+            "HTTP/3"
+        } else {
+            "HTTP/2"
+        };
+        let Some(ip) = endpoint_v4(&value, transport) else {
+            errors.push(format!("{label}: неверный IPv4 endpoint"));
+            continue;
+        };
+        match start_attempt(state, rev, w, &prefs, transport, ip, request_id).await {
+            Ok(ss) => return Ok((ss, transport)),
+            Err(failure) => {
+                errors.push(format!("{label}: {}", failure.error));
+                if !failure.retry {
+                    break;
+                }
+            }
+        }
+    }
+    Err(errors.join("; "))
+}
+
 #[tauri::command]
-pub async fn warp_usque_start(state: tauri::State<'_, AppState>) -> Result<WarpStatusView, String> {
+pub async fn warp_usque_start(
+    state: tauri::State<'_, AppState>,
+    request_id: Option<String>,
+) -> Result<WarpStatusView, String> {
     let mut rev = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
     let w = &state.warp_usque;
     let _op = w.op.lock().await;
-    if w.is_running() || !w.is_registered() {
-        return Err("Проверьте состояние WARP и регистрацию".into());
+    if request_id
+        .as_deref()
+        .is_some_and(|id| !valid_request_id(id))
+    {
+        return Err("Неверный идентификатор WARP".into());
     }
-    let prefs = w.inner.lock().prefs.clone();
-    let tun = prefs.mode == WarpMode::Tun;
-    if tun && (state.vpn.active() || blocked(&state).await) || state.vpn.tun() {
-        return Err("Конфликт VPN или Exit Node".into());
-    }
-    let http = prefs.mode == WarpMode::Http;
-    let port = available(if tun {
-        0
-    } else if http {
-        prefs.http_port
-    } else {
-        prefs.socks_port
-    })?;
-    let mut ss = Session::new()?;
-    if !tun {
-        let ip = endpoint_v4()
-            .and_then(|x| x.parse().ok())
-            .ok_or("Нет endpoint_v4")?;
-        ss.lease = Some(
-            crate::engine::tunnel_guard::acquire("warp.lock", Some(ip))
-                .map_err(|e| e.to_string())?,
-        );
-        if let Err(e) = reload_filter(&state, &mut rev, Some(&mut ss)).await {
-            drop(ss);
-            return Err(e);
-        }
-    }
-    let routing = if tun {
-        let ip = endpoint_v4()
-            .and_then(|x| x.parse().ok())
-            .ok_or("Нет endpoint_v4")?;
-        let listener = available(0)?;
-        if listener == port {
-            return Err("Конфликт локальных портов. Повторите запуск".into());
-        }
-        if core().is_none() {
-            return Err("Нет sing-box-lx".into());
-        }
-        ss.prepare_tun(&state, &mut rev).await?;
-        Some((ip, listener))
-    } else {
-        None
-    };
-    if let Err(e) = ss.usque(&w.config_path(), port, http).await {
-        if let Some(p) = ss.stop().await {
-            p.resume(&state, *rev).await?
-        }
-        if !tun {
-            reload_filter(&state, &mut rev, None).await?
-        }
-        return Err(e);
-    }
-    if let Some((ip, listener)) = routing {
-        let cfg = config(socks(port), true, listener, Some(ip), vec![], vec![]);
-        if let Err(e) = ss.sing(&state, &mut rev, cfg, true, listener).await {
-            if let Some(p) = ss.stop().await {
-                p.resume(&state, *rev).await?
+    let result = connect_warp(&state, &mut rev, request_id.as_deref()).await;
+    let (ss, transport) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            if !w.is_running() {
+                w.inner.lock().last_error = Some(error.clone());
             }
-            return Err(e);
+            return Err(error);
         }
+    };
+    if w.is_cancelled(request_id.as_deref()) {
+        let cancel = AttemptFailure::after_cleanup(
+            "Запуск WARP отменён".into(),
+            cleanup_session(&state, &mut rev, ss).await,
+            false,
+        );
+        w.inner.lock().last_error = Some(cancel.error.clone());
+        return Err(cancel.error);
     }
     {
         let mut i = w.inner.lock();
         i.session = Some(ss);
         i.started = Some(Instant::now());
         i.last_error = None;
-        i.warp = None;
+        i.warp = Some("on".into());
+        i.verified_at = Some(Instant::now());
+        i.transport = Some(transport);
+        i.generation = i.generation.wrapping_add(1);
+        i.start_request = request_id;
     }
     Ok(w.view(actual_exit(&state).await))
 }
 #[tauri::command]
-pub async fn warp_usque_stop(state: tauri::State<'_, AppState>) -> Result<WarpStatusView, String> {
+pub async fn warp_usque_stop(
+    state: tauri::State<'_, AppState>,
+    request_id: Option<String>,
+) -> Result<WarpStatusView, String> {
+    let w = &state.warp_usque;
+    // Register the cancellation before waiting for a start holding start_gate.
+    // The request id also prevents a delayed cancel stopping a later session.
+    if let Some(id) = request_id.as_deref() {
+        w.cancel_start(id)?;
+    }
     let mut rev = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
-    let proxy = state.warp_usque.is_running() && !state.warp_usque.tun();
-    if let Some(p) = state.warp_usque.stop().await {
-        p.resume(&state, *rev).await?
+    let other_request = request_id.is_some() && w.inner.lock().start_request != request_id;
+    if other_request {
+        return Ok(w.view(actual_exit(&state).await));
     }
-    if proxy {
-        reload_filter(&state, &mut rev, None).await?
+    let proxy = w.is_running() && !w.tun();
+    let result = if let Some(p) = w.stop().await {
+        p.resume(&state, *rev).await
+    } else if proxy {
+        restore_proxy_filter(&state, &mut rev).await
+    } else {
+        Ok(())
+    };
+    if let Err(error) = result {
+        w.inner.lock().last_error = Some(error.clone());
+        return Err(error);
     }
-    Ok(state.warp_usque.view(actual_exit(&state).await))
+    w.inner.lock().last_error = None;
+    Ok(w.view(actual_exit(&state).await))
 }
+
 #[tauri::command]
 pub async fn warp_usque_refresh_trace(
     state: tauri::State<'_, AppState>,
 ) -> Result<WarpStatusView, String> {
     let w = &state.warp_usque;
-    let view = w.view(actual_exit(&state).await);
-    if let Some(pid) = view.pid {
-        let result = trace(view.proxy.as_deref()).await;
+    let Ok(_trace) = w.trace_op.try_lock() else {
+        return Ok(w.view(actual_exit(&state).await));
+    };
+    let target = {
+        let i = w.inner.lock();
+        i.session
+            .as_ref()
+            .map(|session| (i.generation, i.prefs.mode, session.port))
+    };
+    if let Some((generation, mode, port)) = target {
+        let proxy = proxy_url(mode, port);
+        let result = if mode == WarpMode::Tun {
+            let (through_tunnel, through_proxy) = tokio::join!(trace(None), trace(Some(&proxy)));
+            if through_tunnel == "on" && through_proxy == "on" {
+                "on".into()
+            } else if through_tunnel == "off" || through_proxy == "off" {
+                "off".into()
+            } else {
+                "unverified".into()
+            }
+        } else {
+            trace(Some(&proxy)).await
+        };
         let mut i = w.inner.lock();
-        if i.session.as_ref().and_then(|s| s.children.first()?.id()) == Some(pid) {
-            i.warp = Some(result)
+        if i.generation == generation && i.session.is_some() {
+            i.warp = Some(result);
+            i.verified_at = Some(Instant::now());
         }
     }
-    Ok(w.view(view.exit_node_active))
+    Ok(w.view(actual_exit(&state).await))
 }
 #[cfg(test)]
 mod tests {
@@ -529,6 +970,121 @@ mod tests {
         assert_eq!(trace_warp("warp=plus\n"), "on");
         assert_eq!(trace_warp("warp=off\n"), "off");
         assert_eq!(trace_warp("<html>warp=on</html>"), "unverified");
+        assert_eq!(trace_warp("warp=unknown\n"), "unverified");
+        assert_eq!(trace_warp("warp=off\nwarp=on\n"), "unverified");
+    }
+
+    #[test]
+    fn v5_config_and_endpoints_match_transport() {
+        let v = serde_json::json!({
+            "private_key": "test-key-not-a-real-credential",
+            "endpoint_pub_key": "fixture-pinned-public-key",
+            "endpoint_v4": "192.0.2.1",
+            "endpoint_h2_v4": "192.0.2.2",
+            "ipv4": "172.16.0.2",
+            "ipv6": "2001:db8::2",
+        });
+        assert!(valid_warp_config(&v));
+        assert_eq!(
+            endpoint_v4(&v, WarpTransport::Quic),
+            Some("192.0.2.1".parse().unwrap())
+        );
+        assert_eq!(
+            endpoint_v4(&v, WarpTransport::Http2),
+            Some("192.0.2.2".parse().unwrap())
+        );
+        let mut v = v;
+        v["endpoint_h2_v4"] = "".into();
+        assert_eq!(
+            endpoint_v4(&v, WarpTransport::Http2),
+            Some("162.159.198.2".parse().unwrap())
+        );
+        v["endpoint_h2_v4"] = "127.0.0.1".into();
+        assert!(endpoint_v4(&v, WarpTransport::Http2).is_none());
+        assert!(
+            valid_warp_config(&v),
+            "H3 remains usable when H2 is invalid"
+        );
+        v["endpoint_pub_key"] = "".into();
+        assert!(!valid_warp_config(&v), "no unpinned WARP sessions");
+        assert!(valid_masque(&v), "shared VPN import validation unchanged");
+    }
+
+    #[test]
+    fn proxy_arguments_use_only_local_listener_and_pinned_transport() {
+        for mode in [WarpMode::Socks5, WarpMode::Tun, WarpMode::Http] {
+            for transport in [WarpTransport::Quic, WarpTransport::Http2] {
+                let args = usque_args(mode, transport, 1081);
+                assert_eq!(
+                    args[0],
+                    if mode == WarpMode::Http {
+                        "http-proxy"
+                    } else {
+                        "socks"
+                    }
+                );
+                assert_eq!(&args[1..7], &["-b", "127.0.0.1", "-p", "1081", "-P", "443"]);
+                assert_eq!(
+                    args.iter().any(|a| a == "--http2"),
+                    transport == WarpTransport::Http2
+                );
+                assert!(args.contains(&"--always-reconnect".into()));
+                assert!(!args
+                    .iter()
+                    .any(|a| a.contains("insecure") || a.contains("local-dns")));
+            }
+        }
+        assert_eq!(proxy_url(WarpMode::Tun, 1081), "socks5h://127.0.0.1:1081");
+    }
+
+    #[test]
+    fn fallback_requires_successful_cleanup_and_pre_tun_failure() {
+        assert!(AttemptFailure::after_cleanup("H3 not verified".into(), Ok(()), true).retry);
+        let failed = AttemptFailure::after_cleanup(
+            "H3 not verified".into(),
+            Err("restore failed".into()),
+            true,
+        );
+        assert!(!failed.retry);
+        assert!(failed.error.contains("restore failed"));
+        assert!(!AttemptFailure::after_cleanup("TUN failed".into(), Ok(()), false).retry);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_request_scoped_and_interrupts_local_wait() {
+        // Construct the manager with no data files and no live processes.
+        let w = WarpUsqueManager {
+            inner: Mutex::new(Inner {
+                prefs: WarpPrefs::default(),
+                session: None,
+                started: None,
+                last_error: None,
+                warp: None,
+                verified_at: None,
+                generation: 0,
+                transport: None,
+                start_request: None,
+            }),
+            op: tokio::sync::Mutex::new(()),
+            trace_op: tokio::sync::Mutex::new(()),
+            cancelled: Mutex::new(std::collections::VecDeque::new()),
+        };
+        w.cancel_start("before-start").unwrap();
+        assert!(w.check_cancelled(Some("before-start")).is_err());
+        assert!(w.check_cancelled(Some("next")).is_ok());
+        assert!(w.cancel_start("invalid id").is_err());
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                cancellable(&w, Some("next"), std::future::pending::<()>())
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                w.cancel_start("next").unwrap();
+            }
+        );
+        assert!(result.unwrap().is_err());
+        assert!(w.check_cancelled(Some("later")).is_ok());
     }
 
     #[test]

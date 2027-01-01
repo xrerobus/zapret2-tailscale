@@ -37,6 +37,8 @@ jobs:
           npm run lint
           npm run test:autotune
           npm run test:network
+          node scripts/check-media.mjs
+          node scripts/check-vpn-autotune.mjs
           node scripts/check-usage.mjs
           node scripts/check-seasons.mjs
           node scripts/check-lua.mjs
@@ -45,12 +47,21 @@ jobs:
           powershell -ExecutionPolicy Bypass -File scripts/setup_binaries.ps1
           if ($LASTEXITCODE) { exit 1 }
           ./scripts/setup_tunnels.ps1
+      - name: Verify pinned WARP CLI capabilities (no account or connection)
+        if: matrix.suite == 'tests'
+        run: |
+          foreach ($mode in @('socks','http-proxy')) {
+            $help = (& bin/usque/usque.exe $mode --help | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $help -notmatch '--http2' -or $help -notmatch '--always-reconnect' -or $help -notmatch '--connect-port') { throw "Pinned WARP core does not support required $mode flags" }
+          }
       - name: Rust tests
         if: matrix.suite == 'tests'
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1
-      - name: Verify generated templates
+      - name: Verify every compatible generated template
         if: matrix.suite == 'tests'
+        timeout-minutes: 15
         run: |
+          $env:ZAPRET_TEST_ALL_DUOS = '1'
           $env:ZAPRET_TEST_ENGINE = (Resolve-Path bin/winws2.exe).Path
           cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor duo_preserves -- --nocapture
       - name: TUN crash, routing and DNS

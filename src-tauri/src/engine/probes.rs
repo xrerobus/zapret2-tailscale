@@ -1230,7 +1230,19 @@ mod tests {
                 super::ResponseCheck::Avatar,
             ).await;
             assert_eq!(metric.http_status, Some(200));
-            assert_eq!(metric.status, expected);
+            // The local server can miss the latency budget on a busy builder.
+            // Slow valid images must degrade, invalid images must always block.
+            if expected == ProbeStatus::Operational {
+                let elapsed = metric.latency_ms.expect("complete image must report latency");
+                assert_eq!(metric.status, if elapsed > 450 {
+                    ProbeStatus::Degraded
+                } else {
+                    ProbeStatus::Operational
+                });
+            } else {
+                assert_eq!(metric.status, expected);
+                assert_eq!(metric.latency_ms, None);
+            }
             assert_eq!(metric.packet_loss_pct, None);
         }
     }

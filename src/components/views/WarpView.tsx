@@ -16,11 +16,16 @@ interface WarpStatus {
   uptime_secs: number;
   proxy: string | null;
   warp: string | null;
+  transport?: string | null;
   last_error: string | null;
   exit_node_active: boolean;
   paused_engine: boolean;
   socks_port: number;
   http_port: number;
+}
+
+export function validWarpPorts(socks: string, http: string): boolean {
+  return [socks, http].every(v => /^\d+$/.test(v) && Number(v) >= 1024 && Number(v) <= 65535);
 }
 
 const MODES: { id: WarpMode; labelKey: "modeSocks5" | "modeTun" | "modeHttp"; descKey: "modeSocks5Desc" | "modeTunDesc" | "modeHttpDesc" }[] = [
@@ -42,54 +47,113 @@ export const WarpView: React.FC = () => {
   const [status, setStatus] = useState<WarpStatus | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const [socksPort, setSocksPort] = useState("1080");
   const [httpPort, setHttpPort] = useState("8000");
   const [portsSaved, setPortsSaved] = useState(false);
   const dirty = useRef(false);
   const mounted = useRef(true);
+  const revision = useRef(0);
+  const querying = useRef<number | null>(null);
+  const busyRef = useRef<string | null>(null);
+  const statusRef = useRef<WarpStatus | null>(null);
+  const traceTime = useRef(0);
+  const startRequest = useRef<string | null>(null);
+  const cancelInFlight = useRef(false);
+  const savedTimer = useRef<number | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (checkTrace = false) => {
+    const expected = ++revision.current;
+    querying.current = expected;
+    if (checkTrace) traceTime.current = Date.now();
     try {
-      const next = await invoke<WarpStatus>("warp_usque_status");
-      if (!mounted.current) return;
+      const next = await invoke<WarpStatus>(checkTrace ? "warp_usque_refresh_trace" : "warp_usque_status");
+      if (!mounted.current || expected !== revision.current) return;
+      statusRef.current = next;
       setStatus(next);
+      setStatusError(null);
       if (dirty.current) return;
       setSocksPort(String(next.socks_port));
       setHttpPort(String(next.http_port));
     } catch (e) {
-      if (mounted.current) setError(String(e));
+      if (mounted.current && expected === revision.current) setStatusError(String(e));
+    } finally {
+      if (querying.current === expected) querying.current = null;
     }
   }, []);
 
   useEffect(() => {
     mounted.current = true;
-    refresh();
-    const id = window.setInterval(refresh, 3000);
+    void refresh();
+    const poll = () => {
+      if (document.hidden || busyRef.current || querying.current !== null) return;
+      const checkTrace = statusRef.current?.state === "running" && Date.now() - traceTime.current >= 20_000;
+      void refresh(checkTrace);
+    };
+    const id = window.setInterval(poll, 3000);
+    document.addEventListener("visibilitychange", poll);
     return () => {
       mounted.current = false;
+      revision.current++;
       window.clearInterval(id);
+      if (savedTimer.current !== null) window.clearTimeout(savedTimer.current);
+      document.removeEventListener("visibilitychange", poll);
     };
   }, [refresh]);
 
   const run = useCallback(async (key: string, fn: () => Promise<unknown>) => {
+    if (busyRef.current) return;
+    busyRef.current = key;
+    revision.current++; // A late pre-action poll must never replace new state.
     setBusy(key);
     setError(null);
     try {
       await fn();
-      await refresh();
     } catch (e) {
-      setError(String(e));
+      if (mounted.current) setError(String(e));
     } finally {
-      setBusy(null);
+      if (mounted.current) await refresh(); // also show rollback or failed-start state
+      busyRef.current = null;
+      if (mounted.current) setBusy(null);
     }
   }, [refresh]);
 
+  const cancelStart = async () => {
+    const requestId = startRequest.current;
+    if (!requestId || cancelInFlight.current) return;
+    cancelInFlight.current = true;
+    setCancelling(true);
+    try { await invoke("warp_usque_stop", { requestId }); }
+    catch (e) { if (mounted.current) setError(String(e)); }
+    finally {
+      cancelInFlight.current = false;
+      if (mounted.current) { setCancelling(false); if (!busyRef.current) void refresh(); }
+    }
+  };
+  const toggle = () => {
+    if (busyRef.current === "start") { void cancelStart(); return; }
+    if (busyRef.current) return;
+    if (statusRef.current?.state === "running") {
+      void run("stop", () => invoke("warp_usque_stop", { requestId: null }));
+      return;
+    }
+    const requestId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+    startRequest.current = requestId;
+    void run("start", async () => {
+      try { await invoke("warp_usque_start", { requestId }); }
+      finally { if (startRequest.current === requestId) startRequest.current = null; traceTime.current = Date.now(); }
+    });
+  };
+
   const running = status?.state === "running";
-  const portsValid = [socksPort, httpPort].every(v => /^\d+$/.test(v) && Number(v) >= 1024 && Number(v) <= 65535);
+  const portsValid = validWarpPorts(socksPort, httpPort);
   const startDisabled = dirty.current || !status || running || busy !== null || !status.registered || !status.binary_present ||
     (status.mode === "tun" && (!status.core_present || status.exit_node_active));
 
   const stateLabel = (() => {
+    if (busy === "start") return cancelling ? w.stopping : w.starting;
+    if (busy === "stop") return w.stopping;
     if (!status) return w.starting;
     switch (status.state) {
       case "running": return w.running;
@@ -101,10 +165,9 @@ export const WarpView: React.FC = () => {
     }
   })();
 
-  const warpLabel = !status || status.warp === null ? w.warpUnverified
-    : status.warp === "on" ? w.warpOn
-    : status.warp === "unverified" ? w.warpUnverified
-    : w.warpOff;
+  const warpLabel = status?.warp === "on" ? w.warpOn
+    : status?.warp === "off" ? w.warpOff
+    : w.warpUnverified;
 
   const savePorts = () => run("ports", async () => {
     await invoke("warp_usque_set_ports", {
@@ -112,8 +175,11 @@ export const WarpView: React.FC = () => {
       httpPort: Number(httpPort),
     });
     dirty.current = false;
-    setPortsSaved(true);
-    window.setTimeout(() => setPortsSaved(false), 2000);
+    if (mounted.current) {
+      setPortsSaved(true);
+      if (savedTimer.current !== null) window.clearTimeout(savedTimer.current);
+      savedTimer.current = window.setTimeout(() => setPortsSaved(false), 2000);
+    }
   });
 
   return (
@@ -129,11 +195,11 @@ export const WarpView: React.FC = () => {
         <button
           type="button"
           className={`warp-toggle ${running ? "is-on" : ""}`}
-          disabled={running ? busy !== null : startDisabled}
-          onClick={() => run("toggle", async () => { await invoke(running ? "warp_usque_stop" : "warp_usque_start"); if (!running) void invoke("warp_usque_refresh_trace").then(refresh).catch(() => {}); })}
+          disabled={busy === "start" ? cancelling : running ? busy !== null : startDisabled}
+          onClick={toggle}
         >
-          {busy === "toggle" && <Loader2 size={14} className="spin" aria-hidden />}
-          {running ? w.disable : w.enable}
+          {(busy === "start" || busy === "stop") && <Loader2 size={14} className="spin" aria-hidden />}
+          {busy === "start" ? (cancelling ? w.stopping : w.disable) : running ? w.disable : w.enable}
         </button>
       </header>
 
@@ -142,7 +208,7 @@ export const WarpView: React.FC = () => {
           <span className="warp-label">{stateLabel}</span>
           {running && status && (
             <span className="warp-meta">
-              {status.proxy ?? "TUN"} · {fmtUptime(status.uptime_secs)} · PID {status.pid ?? "?"}
+              {status.proxy ?? "TUN"} · {status.transport ?? w.warpUnverified} · {fmtUptime(status.uptime_secs)} · PID {status.pid ?? "?"}
             </span>
           )}
         </div>
@@ -155,7 +221,7 @@ export const WarpView: React.FC = () => {
         {status?.last_error && (
           <div className="warp-err">{w.lastError}: {status.last_error}</div>
         )}
-        {error && <div className="warp-err">{error}</div>}
+        {(error || statusError) && (error || statusError) !== status?.last_error && <div className="warp-err">{error || statusError}</div>}
       </section>
 
       <section className="t-card warp-card">
@@ -165,7 +231,7 @@ export const WarpView: React.FC = () => {
             <button
               key={m.id}
               type="button"
-              disabled={running || busy !== null}
+              disabled={!status || running || busy !== null}
               className={`warp-mode ${status?.mode === m.id ? "is-active" : ""}`}
               onClick={() => run("mode", () => invoke("warp_usque_set_mode", { mode: m.id }))}
             >
@@ -184,7 +250,7 @@ export const WarpView: React.FC = () => {
               min={1024}
               max={65535}
               value={socksPort}
-              disabled={running || busy !== null}
+              disabled={!status || running || busy !== null}
               onChange={(e) => { dirty.current = true; setSocksPort(e.target.value); }}
             />
           </label>
@@ -196,11 +262,11 @@ export const WarpView: React.FC = () => {
               min={1024}
               max={65535}
               value={httpPort}
-              disabled={running || busy !== null}
+              disabled={!status || running || busy !== null}
               onChange={(e) => { dirty.current = true; setHttpPort(e.target.value); }}
             />
           </label>
-          <button type="button" className="t-btn t-btn-ghost" disabled={!portsValid || running || busy !== null} onClick={savePorts}>
+          <button type="button" className="t-btn t-btn-ghost" disabled={!status || !dirty.current || !portsValid || running || busy !== null} onClick={savePorts}>
             {portsSaved ? w.saved : w.savePorts}
           </button>
         </div>
@@ -213,7 +279,7 @@ export const WarpView: React.FC = () => {
           <button
             type="button"
             className="t-btn t-btn-primary"
-            disabled={busy !== null || running || !!status?.registered}
+            disabled={!status?.binary_present || busy !== null || running || !!status?.registered}
             onClick={() => { if (window.confirm(w.registerHint)) void run("register", () => invoke("warp_usque_register")); }}
           >
             {busy === "register" ? w.starting : w.register}
@@ -221,7 +287,7 @@ export const WarpView: React.FC = () => {
           <button
             type="button"
             className="t-btn t-btn-ghost"
-            disabled={busy !== null || running || !status?.registered}
+            disabled={!status?.binary_present || busy !== null || running || !status?.registered}
             onClick={() => run("enroll", () => invoke("warp_usque_enroll"))}
           >
             {busy === "enroll" ? w.starting : w.enroll}
@@ -229,8 +295,8 @@ export const WarpView: React.FC = () => {
           <button
             type="button"
             className="t-btn t-btn-ghost"
-            disabled={busy !== null}
-            onClick={() => run("trace", () => invoke("warp_usque_refresh_trace"))}
+            disabled={!running || busy !== null}
+            onClick={() => run("trace", async () => { traceTime.current = Date.now(); await invoke("warp_usque_refresh_trace"); })}
           >
             <RefreshCw size={14} aria-hidden /> {w.check}
           </button>

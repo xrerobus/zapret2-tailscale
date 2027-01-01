@@ -67,6 +67,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:network
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-media.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-vpn-autotune.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/check-lua.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -240,6 +244,8 @@ jobs:
         run: |
           npm run test:autotune
           npm run test:network
+          node scripts/check-media.mjs
+          node scripts/check-vpn-autotune.mjs
           npm run build
 
       - name: Setup runtime binaries

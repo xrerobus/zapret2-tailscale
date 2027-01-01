@@ -1,4 +1,5 @@
 mod commands;
+mod media_check;
 mod dns_check;
 mod network;
 mod gui_instance;
@@ -722,6 +723,8 @@ async fn main() {
             commands::ping_custom_target,
             commands::probe_strategy,
             commands::finalist_diagnostics,
+            commands::check_media,
+            commands::cancel_media,
             commands::probe_strategy_screen,
             commands::classify_target,
             commands::cancel_classify_target,
@@ -755,6 +758,7 @@ async fn main() {
             vpn::vpn_connect,
             vpn::vpn_stop,
             vpn::vpn_ping,
+            vpn::vpn_cancel_scan,
             vpn::vpn_manage,
             vpn::vpn_diagnostics,
             vpn::vpn_traffic,

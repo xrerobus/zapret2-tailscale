@@ -1,0 +1,151 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zapret2 · Проверка соединения</title>
+<style>
+:root{color-scheme:dark;font:16px/1.45 system-ui;color:#eee;background:#11141b}
+body{max-width:740px;margin:2vh auto;padding:0 12px}section{padding:14px;background:#1c2330;border-radius:16px;margin:12px 0}
+h1,h2,p{margin:4px 0 10px}h1{font-size:23px}h2{font-size:18px}p,small{color:#c3cee2}button,input,select{font:inherit;padding:8px;border:1px solid #546788;border-radius:9px;max-width:100%;margin:4px}
+button{cursor:pointer;background:#2563b2;color:white}iframe{display:block;width:100%;aspect-ratio:16/9;min-height:200px;border:0}input{width:84px}a,output{color:#8edcff}output{display:block}
+</style>
+<h1>zapret2 · Проверка финалиста</h1>
+<p>Результат передаётся только локальному приложению. Осталось <b id="timer"></b> с. Не переключайте стратегию.</p>
+<form>
+<section id="yt"><h2>YouTube · проверка воспроизведения</h2>
+<div id="container"><div id="player"></div></div>
+<output id="info">Загрузка официального плеера…</output>
+<p>Если видео не началось, нажмите ▶. После 5 секунд плеер перемотает видео и проверит ещё 5 секунд. Не перематывайте вручную.</p>
+<select id="video" aria-label="Результат YouTube"><option value="auto">По показаниям плеера</option><option value="manual">Вручную проверил видео и перемотку, работают</option><option value="failed">Не работает или зависает</option><option value="unknown">Не проверено</option></select>
+<a href="https://www.youtube.com/watch?v=aqz-KE-bpKQ" target="_blank" rel="noopener noreferrer">Открыть на YouTube</a></section>
+<section id="dc"><h2>Discord · голосовой канал</h2>
+<p>Переподключитесь к голосовому каналу. Проверьте два направления звука и введите доступные показатели из статистики голоса. Оставьте неизвестные поля пустыми. Записи микрофона нет.</p>
+<select id="voice" aria-label="Голос"><option value="unknown">Не проверено</option><option value="both">Оба слышим друг друга без перебоев</option><option value="oneway">Звук только в одну сторону</option><option value="bad">Задержки, обрывы или нет связи</option></select><br>
+<label>Пинг, мс<input type="number" id="ping" min="0" max="10000"></label>
+<label>Потери, %<input type="number" id="loss" min="0" max="100" step="any"></label>
+<label>Джиттер, мс<input type="number" id="jitter" min="0" max="10000"></label>
+</section>
+<button id="send">Передать результат</button><button type="button" id="skip">Пропустить</button>
+<output id="status"></output>
+</form>
+<script>
+const goal='__GOAL__', el=id=>document.getElementById(id);
+const hasVideo=goal!=='discord',hasVoice=goal!=='youtube';
+el('yt').hidden=!hasVideo;el('dc').hidden=!hasVoice;
+if(!hasVoice){
+ el('send').hidden=el('video').hidden=true;
+ el('info').textContent='Автотест запущен. Передача результата автоматическая.';
+}
+let player,startup_ms=null,stalls=0,auto='unknown',phase=0,started=0,previous=0,progress=0,buffering=false,done=false;
+let seekArrived=false,seekObserved=0;
+const began=performance.now();
+function show(s){el('info').textContent=s}
+function stop(){if(player?.pauseVideo)player.pauseVideo()}
+function observe(){
+ if(done||phase===2||!player?.getPlayerState)return;
+ const state=player.getPlayerState(),t=player.getCurrentTime();
+ if(!Number.isFinite(t)||t<0){previous=0;return}
+ // A timestamp beyond 60 seconds alone is not a seek. Observe the actual
+ // discontinuity near the requested position, including while buffering.
+ if(phase===1&&!seekArrived){
+   const jumped=Math.abs(t-seekObserved)>3;
+   seekObserved=t;
+   if(jumped&&Math.abs(t-60)<=3)seekArrived=true;
+   else{previous=0;return}
+ }
+ if(state===3&&!buffering&&progress>0)stalls++;
+ buffering=state===3;
+ if(state!==1){previous=0;return}
+ if(phase===1&&t<57){previous=progress=0;seekArrived=false;seekObserved=t;return}
+ if(previous>0&&(t<previous||t-previous>1.5))progress=0;
+ if(previous>0&&t>previous&&t-previous<=1.5){
+   if(startup_ms===null&&started>0)startup_ms=Math.round(performance.now()-started);
+   progress+=t-previous;
+ }
+ previous=t;
+ show((phase?'После перемотки':'До перемотки')+' · '+Math.min(5,progress).toFixed(1)+' / 5 с · буферизация '+stalls);
+ if(progress>=5){
+   if(!phase){phase=1;progress=previous=0;seekArrived=false;seekObserved=t;player.seekTo(60,true);player.playVideo();return}
+   phase=2;auto='played';stop();
+   show('Воспроизведение и перемотка прошли · старт '+(startup_ms??'—')+' мс · буферизация '+stalls);
+   if(!hasVoice&&el('video').value==='auto')submitResult(false);
+ }
+}
+let attempt=0,ready=false,problem=0,loadTimer,lastAdvance=0;
+function failPlayer(code){
+ if(done||phase===2)return;
+ problem=code;clearTimeout(loadTimer);
+ if(attempt===1&&!started){
+   show('Повторная загрузка плеера…');
+   loadPlayer();return;
+ }
+ if(hasVoice)el('send').hidden=el('video').hidden=false;
+ show((code<0?'API YouTube не ответил':'Ошибка YouTube '+code)+'. Проверьте вручную по ссылке.');
+ if(!hasVoice){el('video').value='unknown';submitResult(false)}
+}
+function createPlayer(){
+ if(done||ready||player||!window.YT?.Player)return;
+ const generation=attempt;
+ player=new YT.Player('player',{videoId:attempt===1?'aqz-KE-bpKQ':'M7lc1UVf-VE',
+ host:'https://www.youtube.com',
+ playerVars:{origin:location.origin,playsinline:1},events:{
+ onReady:e=>{if(done||generation!==attempt)return;ready=true;problem=0;clearTimeout(loadTimer);lastAdvance=performance.now();if(!started)started=lastAdvance;e.target.mute();e.target.playVideo();show('Ожидание запуска. Если нужно, нажмите ▶')},
+ onAutoplayBlocked:()=>{if(generation===attempt){started=0;show('Нажмите ▶ для запуска')}},
+ onStateChange:e=>{if(generation===attempt&&!started&&(e.data===1||e.data===3))started=performance.now()},
+ onError:e=>{if(generation===attempt){auto='unknown';failPlayer(e.data)}}
+ }});
+}
+function loadPlayer(){
+ const generation=++attempt;
+ ready=false;phase=0;previous=progress=0;buffering=false;
+ seekArrived=false;seekObserved=0;startup_ms=null;started=0;
+ player?.destroy?.();player=null;
+ const target=document.createElement('div');target.id='player';el('container').replaceChildren(target);
+ loadTimer=setTimeout(()=>{if(!ready)failPlayer(player?-3:-2)},15000);
+ if(window.YT?.Player){createPlayer();return}
+ const script=document.createElement('script');script.src='https://www.youtube.com/iframe_api'+(attempt===2?'?retry=1':'');
+ script.onerror=()=>{if(generation===attempt&&!ready)failPlayer(-1)};document.head.append(script);
+}
+window.onYouTubeIframeAPIReady=createPlayer;
+if(hasVideo)loadPlayer();
+function closeTest(text){done=true;stop();el('status').textContent=text;el('send').disabled=el('skip').disabled=true}
+if('__TRACE__'==='yes'){
+ const trace=setInterval(()=>{
+  if(done)return clearInterval(trace);
+  const data=[phase,player?.getPlayerState?.()??-9,Math.floor(player?.getCurrentTime?.()??0),Math.floor(progress),stalls,attempt,problem];
+  fetch(location.pathname,{method:'POST',headers:{'X-Player-State':JSON.stringify(data)}}).catch(()=>clearInterval(trace));
+ },3000);
+}
+const timer=setInterval(()=>{
+ const left=175-Math.floor((performance.now()-began)/1000);
+ el('timer').textContent=Math.max(0,left);
+ if(!hasVoice && !done && !sending && left<=130){
+   el('video').value=ready?'failed':'unknown';submitResult(false);return
+ }
+ if(done||left<=0){clearInterval(timer);if(!done)closeTest('Время вышло. Вкладку можно закрыть.');return}
+ if(hasVideo){
+   const before=progress;
+   observe();
+   if(progress!==before)lastAdvance=performance.now();
+   if(!hasVoice&&attempt===1&&ready&&phase!==2&&performance.now()-lastAdvance>12000){
+     if(!buffering||!progress)stalls++;
+     show('Воспроизведение остановилось. Повторная загрузка…');
+     loadPlayer();
+   }
+ }
+},250);
+let sending=false;
+async function submitResult(skip){
+ if(done||sending)return;
+ const val=id=>skip||!hasVoice||!el(id).value?null:el(id).valueAsNumber;
+ const video=!hasVideo?'off':skip?'unknown':el('video').value==='auto'||(el('video').value==='manual'&&auto==='played')?auto:el('video').value;
+ if(!skip&&video==='unknown'&&el('video').value==='auto'){el('status').textContent='Дождитесь результата или выберите ручную оценку видео.';return}
+ const data={video,voice:!hasVoice?'off':skip?'unknown':el('voice').value,startup_ms,stalls,ping:val('ping'),loss:val('loss'),jitter:val('jitter')};
+ sending=true;
+ try{
+  const res=await fetch(location.pathname,{method:'POST',headers:{'X-Measurement':JSON.stringify(data)}});
+  if(!res.ok)throw Error();
+  closeTest('Результат передан. Вкладку можно закрыть.');
+  if(!hasVoice)setTimeout(()=>window.close(),700);
+ }catch{closeTest('Проверка завершена или отменена. Данные не переданы.')}
+}
+document.querySelector('form').onsubmit=e=>{e.preventDefault();submitResult(false)};
+el('skip').onclick=()=>submitResult(true);
+</script></html>

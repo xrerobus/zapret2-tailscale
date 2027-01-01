@@ -1,5 +1,38 @@
 use super::*;
 
+// Keep cancellation scoped, even if the cancellation IPC arrives before a probe.
+static CANCELLED_SCANS: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+fn valid_scan_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+fn scan_cancelled(id: &str) -> bool {
+    CANCELLED_SCANS.lock().iter().any(|value| value == id)
+}
+#[tauri::command]
+pub fn vpn_cancel_scan(run_id: String) -> Result<(), String> {
+    if !valid_scan_id(&run_id) {
+        return Err("Invalid VPN scan id".into());
+    }
+    let mut scans = CANCELLED_SCANS.lock();
+    if !scans.contains(&run_id) {
+        if scans.len() >= 128 {
+            scans.pop_front();
+        }
+        scans.push_back(run_id);
+    }
+    Ok(())
+}
+async fn wait_scan_cancelled(id: Option<&str>) {
+    if let Some(id) = id {
+        while !scan_cancelled(id) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 #[derive(Deserialize)]
 pub struct AppRules {
     pub mode: String,
@@ -8,6 +41,18 @@ pub struct AppRules {
 }
 impl AppRules {
     pub(super) fn apply(self, cfg: &mut Value) -> Result<(), String> {
+        // Unknown mode must never silently become a direct-routing rule.
+        if !matches!(self.mode.as_str(), "system" | "direct" | "only") {
+            return Err("Invalid app routing mode".into());
+        }
+        if self
+            .selected
+            .iter()
+            .chain(&self.blocked)
+            .any(|p| p.trim().is_empty() || p.contains('\0'))
+        {
+            return Err("Invalid app path".into());
+        }
         let only = self.mode == "only";
         if only && self.selected.is_empty() {
             return Err("Выберите приложения для VPN".into());
@@ -68,10 +113,17 @@ async fn via_proxy(
     if p.kind == "MTProto" {
         return Err("MTProto · TCP / ICMP".into());
     }
+    if !matches!(opts.mode.as_str(), "default" | "double" | "keepalive") {
+        return Err("Invalid HTTP probe mode".into());
+    }
     let url = reqwest::Url::parse(opts.url.trim()).map_err(|_| "URL")?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("HTTP(S) URL".into());
     }
+    // Prevent competing probes from selecting the same free loopback port
+    // while starting their independent cores. HTTP requests remain parallel.
+    static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let start = START.lock().await;
     let port = available(0)?;
     if xray::supported(&p.kind, &p.node) {
         xray::start(session, &p.node, port).await?
@@ -94,6 +146,7 @@ async fn via_proxy(
             )
             .await?;
     }
+    drop(start);
     measure_http(port, opts, url).await
 }
 // A failed request never counts as a zero. With only two replies use the
@@ -154,6 +207,7 @@ async fn measure_http(port: u16, opts: &Probe, url: reqwest::Url) -> Result<u64,
     let proxy =
         reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
     let client = reqwest::Client::builder()
+        .no_proxy()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(opts.timeout.unwrap_or(7).clamp(1, 60)))
@@ -175,13 +229,27 @@ async fn measure_http(port: u16, opts: &Probe, url: reqwest::Url) -> Result<u64,
                 // Measure time to headers. Validate the response before recording it.
                 if opts.mode == "keepalive" {
                     let mut size = 0;
-                    while let Some(chunk) =
-                        r.chunk().await.map_err(|e| e.without_url().to_string())?
-                    {
-                        size += chunk.len();
-                        if size > 1048576 {
-                            break;
+                    let mut valid = true;
+                    loop {
+                        match r.chunk().await {
+                            Ok(Some(chunk)) => {
+                                size += chunk.len();
+                                if size > 1048576 {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                error = e.without_url().to_string();
+                                valid = false;
+                                break;
+                            }
                         }
+                    }
+                    // One truncated response must not erase a valid earlier
+                    // measurement or prevent the next independent attempt.
+                    if !valid {
+                        continue;
                     }
                 }
                 best = Some(best.map_or(ms, |b: u64| b.min(ms)));
@@ -197,40 +265,119 @@ pub async fn vpn_ping(
     state: State<'_, AppState>,
     id: usize,
     probe: Option<Probe>,
+    expected_revision: Option<String>,
+    run_id: Option<String>,
 ) -> Result<u64, String> {
+    if run_id.as_deref().is_some_and(|id| !valid_scan_id(id)) {
+        return Err("Invalid VPN scan id".into());
+    }
     static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(10);
-    let _permit = LIMIT.acquire().await.map_err(|_| "Busy")?;
+    let _permit = tokio::select! {
+        biased;
+        _ = wait_scan_cancelled(run_id.as_deref()) => return Err("VPN scan cancelled".into()),
+        p = LIMIT.acquire() => p.map_err(|_| "Busy")?,
+    };
     ensure_not_exiting(&state)?;
     let list = profiles()?;
     let p = list.get(id).ok_or("Нет профиля")?;
+    p.verify_revision(expected_revision.as_deref())?;
     let addr = p.address()?;
     if let Some(opts) = probe {
         match opts.kind.as_str() {
             "ICMP" => {
-                let raw=powershell(r#"$p=[Net.NetworkInformation.Ping]::new()
+                let ping = powershell(
+                    r#"$p=[Net.NetworkInformation.Ping]::new()
 try {
     $hostName=$env:VPN_TEST_HOST.Trim('[',']')
     $ip=[Net.Dns]::GetHostAddresses($hostName) | Sort-Object { if($_.AddressFamily -eq 'InterNetwork'){0}else{1} } | Select-Object -First 1
     for($i=0;$i -lt 3;$i++) { try { $r=$p.Send($ip,1800); if($r.Status -eq 'Success'){$r.RoundtripTime} } catch {} }
-} finally { $p.Dispose() }"#,addr.0).await?;
+} finally { $p.Dispose() }"#,
+                    addr.0,
+                );
+                let raw = tokio::select! {
+                    biased;
+                    _ = wait_scan_cancelled(run_id.as_deref()) => return Err("VPN scan cancelled".into()),
+                    result=ping => result?,
+                };
                 return ping_median(raw.lines().filter_map(|s| s.trim().parse().ok()).collect())
                     .ok_or_else(|| "ICMP: нет двух ответов из трёх".into());
             }
             "GET" | "HEAD" => {
                 let mut session = Session::new()?;
-                let result = via_proxy(&state, p, &opts, &mut session).await;
+                let result = tokio::select! {
+                    biased;
+                    _ = wait_scan_cancelled(run_id.as_deref()) => Err("VPN scan cancelled".into()),
+                    result=via_proxy(&state, p, &opts, &mut session) => result,
+                };
                 session.stop().await;
                 return result;
             }
-            _ => {}
+            "TCP" => {}
+            _ => return Err("Invalid probe method".into()),
         }
     }
-    tcp_ping(addr).await
+    tokio::select! {
+        biased;
+        _ = wait_scan_cancelled(run_id.as_deref()) => Err("VPN scan cancelled".into()),
+        result=tcp_ping(addr) => result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_app_rules_do_not_modify_the_route() {
+        let original = json!({"route":{"final":"vpn","rules":[]}});
+        for (mode, selected) in [
+            ("broken", vec!["app.exe".to_owned()]),
+            ("direct", vec![" ".to_owned()]),
+        ] {
+            let mut cfg = original.clone();
+            assert!(AppRules {
+                mode: mode.into(),
+                selected,
+                blocked: vec![]
+            }
+            .apply(&mut cfg)
+            .is_err());
+            assert_eq!(cfg, original);
+        }
+    }
+    #[tokio::test]
+    async fn cancellation_is_scoped_and_can_arrive_first() {
+        let cancelled = "vpn-test-cancel-first";
+        vpn_cancel_scan(cancelled.into()).unwrap();
+        assert!(scan_cancelled(cancelled));
+        assert!(!scan_cancelled("vpn-test-other"));
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_scan_cancelled(Some(cancelled))
+        )
+        .await
+        .is_ok());
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_scan_cancelled(Some("vpn-test-other"))
+        )
+        .await
+        .is_err());
+        assert!(vpn_cancel_scan("invalid id!".into()).is_err());
+    }
+    #[test]
+    fn revised_profile_cannot_use_an_old_measurement() {
+        let mut p = Profile::new(
+            "SOCKS5",
+            "same",
+            json!({"server":"profile.invalid","server_port":1080,"password":"first"}),
+        )
+        .unwrap();
+        let revision = p.revision();
+        assert!(p.verify_revision(Some(&revision)).is_ok());
+        p.node["password"] = json!("second");
+        assert_ne!(p.revision(), revision);
+        assert!(p.verify_revision(Some(&revision)).is_err());
+    }
     #[tokio::test]
     async fn ping_checks() {
         assert_eq!(ping_median(vec![23, 800, 21]), Some(23));
@@ -248,6 +395,59 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+    #[tokio::test]
+    async fn keepalive_body_failure_does_not_discard_successful_other_attempt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for fail_first in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                for attempt in 0..2 {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut hello = [0; 3];
+                    sock.read_exact(&mut hello).await.unwrap();
+                    assert_eq!(hello, [5, 1, 0]);
+                    sock.write_all(&[5, 0]).await.unwrap();
+                    let mut header = [0; 5];
+                    sock.read_exact(&mut header).await.unwrap();
+                    assert_eq!(header[3], 3);
+                    let mut dest = vec![0; header[4] as usize + 2];
+                    sock.read_exact(&mut dest).await.unwrap();
+                    sock.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                        .await
+                        .unwrap();
+                    let mut request = vec![];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(sock.read_u8().await.unwrap());
+                    }
+                    if (attempt == 0) == fail_first {
+                        sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nx",
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            let opts = Probe {
+                timeout: Some(2),
+                kind: "GET".into(),
+                mode: "keepalive".into(),
+                url: "http://probe.invalid/ping".into(),
+            };
+            assert!(measure_http(port, &opts, opts.url.parse().unwrap())
+                .await
+                .is_ok());
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
     #[tokio::test]
     async fn proxy_request_modes() {

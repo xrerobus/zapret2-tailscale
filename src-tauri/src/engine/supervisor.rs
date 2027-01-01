@@ -395,6 +395,14 @@ enum StartMode {
     Guard,
 }
 
+impl StartMode {
+    fn can_reuse(self, active: Option<&str>, requested: &str, custom: bool) -> bool {
+        // Explicit reuse is handled by confirmation_pid before start_probe.
+        // Consecutive independent trials must not share an engine process.
+        self != Self::Probe && !custom && active == Some(requested)
+    }
+}
+
 /// The main Supervisor managing the WinDivert and winws2 lifecycle.
 pub struct Supervisor {
     /// Serializes start()/stop() so they can never interleave: a stop() racing
@@ -1008,8 +1016,8 @@ impl Supervisor {
                 let requested = strategy_id.clone().or_else(|| {
                     crate::platform::settings::settings_snapshot().last_strategy_id.clone()
                 }).unwrap_or_else(|| "flowseal-alt".into());
-                if active.as_deref() == Some(&requested) && custom_args.is_none()
-                    && !self.active_custom_args.load(Ordering::SeqCst) {
+                if mode.can_reuse(active.as_deref(), &requested,
+                    custom_args.is_some() || self.active_custom_args.load(Ordering::SeqCst)) {
                     // The user can explicitly select the currently probed preset.
                     drop(state);
                     if mode == StartMode::User {
@@ -2590,26 +2598,21 @@ impl Supervisor {
             "--lua-init=@zapret-antidpi.lua".into(),
             "--lua-init=@zapret-auto.lua".into(),
         ];
-        let mut blobs = imported.blobs.to_vec();
-        if let Some(yt) = donor {
-            for name in yt.blobs {
-                if !blobs.contains(name) { blobs.push(name); }
-            }
-        }
+        let blobs = match donor {
+            Some(yt) => crate::engine::duo::required_blobs(imported, yt)
+                .expect("duo pairing already validated file blob mappings"),
+            None => imported.blobs.to_vec(),
+        };
         for name in blobs {
             if let Some(file) = crate::engine::imported_strategies::blob_file(name) {
                 args.push(format!("--blob={}:@{}", name, file));
             }
         }
-        for (index, (slug, profile_args)) in imported.profiles.iter().enumerate() {
-            let profile_args = donor
-                .filter(|_| *slug == "youtube")
-                .and_then(|yt| yt.profiles.iter().find(|(s, _)| s == slug))
-                .map_or(profile_args, |(_, args)| args);
+        for (index, (slug, profile_args)) in crate::engine::duo::effective_profiles(imported, donor).enumerate() {
             // The first profile already exists. Opening another leaves an empty filter.
             let header = if index == 0 { "name" } else { "new" };
             args.push(format!("--{header}={slug}"));
-            for arg in *profile_args {
+            for arg in profile_args {
                 if let Some(pos) = arg.find("{L}") {
                     let file = &arg[pos + 3..];
                     args.push(format!("{}{}", &arg[..pos], list_path(file)));
@@ -3820,6 +3823,16 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_probes_never_reuse_the_active_engine() {
+        for id in ["kinlay0-exp1", "duo:kinlay0-exp1:kinlay0-exp2"] {
+            assert!(!StartMode::Probe.can_reuse(Some(id), id, false));
+            assert!(StartMode::User.can_reuse(Some(id), id, false));
+            assert!(!StartMode::User.can_reuse(Some(id), id, true));
+            assert!(!StartMode::User.can_reuse(None, id, false));
+        }
+    }
 
     fn log_line(timestamp: u64) -> LogCommand {
         LogCommand::Line(LogEntry { timestamp, level: "info".into(), message: String::new(), sequence: None })
@@ -5290,6 +5303,41 @@ mod tests {
         Supervisor::build_imported_args(imported, auto, &|f| format!("lists/{}", f))
     }
 
+    // Never leave an isolated CI worker hanging on one malformed native
+    // dry-run. Files drain stdout/stderr without pipe-capacity deadlocks.
+    #[cfg(windows)]
+    fn bounded_dry_run(command: &mut std::process::Command) -> Result<std::process::Output, String> {
+        use std::{io::{Read, Seek, SeekFrom}, process::{Output, Stdio}, time::{Duration, Instant}};
+        let mut stdout = tempfile::tempfile().map_err(|e| e.to_string())?;
+        let mut stderr = tempfile::tempfile().map_err(|e| e.to_string())?;
+        command.stdout(Stdio::from(stdout.try_clone().map_err(|e| e.to_string())?))
+            .stderr(Stdio::from(stderr.try_clone().map_err(|e| e.to_string())?));
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                other => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(match other {
+                        Ok(None) => "dry-run exceeded 8 seconds".into(),
+                        Err(error) => error.to_string(),
+                        Ok(Some(_)) => unreachable!(),
+                    });
+                }
+            }
+        };
+        stdout.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        stderr.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        stdout.take(65536).read_to_end(&mut out).map_err(|e| e.to_string())?;
+        stderr.take(65536).read_to_end(&mut err).map_err(|e| e.to_string())?;
+        Ok(Output { status, stdout: out, stderr: err })
+    }
+
     #[test]
     fn duo_preserves_base_sections_and_resolves_only_bundled_templates() {
         use crate::engine::{duo, imported_strategies::all};
@@ -5298,37 +5346,96 @@ mod tests {
             assert!(duo::pair(bad).is_none());
         }
         let mut count = 0;
+        #[allow(unused_mut)]
+        let mut native_count = 0;
+        #[allow(unused_mut)]
+        let mut failures = Vec::<String>::new();
         for yt in all() {
             for ds in all() {
                 let id = format!("duo:{}:{}", yt.id, ds.id);
                 if duo::pair(&id).is_none() { continue; }
                 count += 1;
-                let args = Supervisor::build_template_args(ds, Some(yt), Some("auto.txt"), &|f| format!("lists/{f}"));
-                let base = imported_test_args(ds.id, Some("auto.txt"));
-                let donor = imported_test_args(yt.id, None);
-                for (slug, _) in ds.profiles {
-                    let source = if *slug == "youtube" { &donor } else { &base };
-                    assert_eq!(section_of(&args, slug), section_of(source, slug), "{id}");
+                for prefix in ["lists", "C:/Program Files/Zapret Test/lists"] {
+                    let resolve = |f: &str| format!("{prefix}/{f}");
+                    let auto_path = resolve("list-auto.txt");
+                    for auto in [None, Some(auto_path.as_str())] {
+                        let args = Supervisor::build_template_args(ds, Some(yt), auto, &resolve);
+                        let base = Supervisor::build_imported_args(ds, auto, &resolve);
+                        let donor = Supervisor::build_imported_args(yt, None, &resolve);
+                        assert_eq!(&args[..5], &base[..5], "{id}: global capture/init flags");
+                        let expected: Vec<_> = ds.profiles.iter().enumerate()
+                            .map(|(i, (slug, _))| format!("--{}={slug}", if i == 0 { "name" } else { "new" }))
+                            .collect();
+                        let actual: Vec<_> = args.iter().filter(|arg| arg.starts_with("--new=") || arg.starts_with("--name=")).cloned().collect();
+                        assert_eq!(actual, expected, "{id}: base section order");
+                        for (slug, _) in ds.profiles {
+                            let source = if *slug == "youtube" { &donor } else { &base };
+                            // Section header belongs to the base order, not donor.
+                            assert_eq!(&section_of(&args, slug)[1..], &section_of(source, slug)[1..], "{id}/{slug}");
+                        }
+                        assert!(!args.iter().any(|arg| arg.contains("{L}")), "{id}: unresolved path");
+                        assert_eq!(args.iter().filter(|arg| arg.starts_with("--hostlist-auto=")).count(), usize::from(auto.is_some()), "{id}");
+                        if auto.is_some() {
+                            assert!(section_of(&args, "domain_tls").contains(&format!("--hostlist-auto={auto_path}")), "{id}");
+                        }
+
+                        let first_section = args.iter().position(|arg| arg.starts_with("--name=")).unwrap();
+                        let mut registered = std::collections::HashSet::new();
+                        for arg in &args[..first_section] {
+                            let Some(registration) = arg.strip_prefix("--blob=") else { continue };
+                            let (name, file) = registration.split_once(":@").expect("file-backed blob definition");
+                            assert!(registered.insert(name), "{id}: duplicate blob {name}");
+                            assert_eq!(crate::engine::imported_strategies::blob_file(name), Some(file), "{id}");
+                        }
+                        // Compute dependencies from the finished arguments, not
+                        // the generator, and require an exact file registry.
+                        let mut referenced = std::collections::HashSet::new();
+                        for arg in &args[first_section..] {
+                            assert!(!arg.starts_with("--blob="), "{id}: late blob registration");
+                            if !arg.starts_with("--lua-desync=") { continue; }
+                            for part in arg.split(':') {
+                                let Some(name) = ["blob=", "seqovl_pattern=", "fallback="].iter().find_map(|prefix| part.strip_prefix(prefix)) else { continue };
+                                if name.starts_with("0x") || crate::engine::imported_strategies::is_runtime_blob(name) { continue; }
+                                referenced.insert(name);
+                            }
+                        }
+                        assert_eq!(registered, referenced, "{id}: missing or unused file-backed payload");
+                    }
                 }
-                let blobs: Vec<_> = args.iter().filter(|a| a.starts_with("--blob=")).collect();
-                assert_eq!(blobs.len(), blobs.iter().collect::<std::collections::HashSet<_>>().len());
                 #[cfg(windows)]
-                if count <= 3 {
+                if count <= 3 || std::env::var_os("ZAPRET_TEST_ALL_DUOS").is_some() {
                     if let Some(exe) = std::env::var_os("ZAPRET_TEST_ENGINE") {
                         use std::os::windows::process::CommandExt;
                         let dry = Supervisor::build_template_args(ds, Some(yt), None, &|f| format!("lists/{f}"));
-                        let out = std::process::Command::new(exe)
+                        let mut command = std::process::Command::new(exe);
+                        command
                             .env("__COMPAT_LAYER", "RunAsInvoker")
                             .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin"))
                             .creation_flags(0x08000000).args(["--dry-run", "--wf-raw-filter=false"])
-                            .args(&dry).output().unwrap();
-                        assert!(out.status.success(), "{id}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                            .args(&dry);
+                        let mut out = bounded_dry_run(&mut command).unwrap_or_else(|error| panic!("{id}: {error}"));
+                        // STATUS_DLL_INIT_FAILED happens before parsing the recipe.
+                        // Only retry this startup error, never a rejected configuration.
+                        if out.status.code() == Some(0xc0000142u32 as i32) {
+                            eprintln!("DLL init retry: {id}");
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            out = bounded_dry_run(&mut command).unwrap_or_else(|error| panic!("{id}: {error}"));
+                        }
+                        native_count += 1;
+                        if !out.status.success() {
+                            failures.push(format!("{id}: {} {} {}", out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+                        }
                     }
                 }
             }
         }
-        assert!(count > 0);
-        eprintln!("Verified {count} compatible recipes");
+        assert_eq!(count, 588);
+        #[cfg(windows)]
+        if std::env::var_os("ZAPRET_TEST_ALL_DUOS").is_some() && std::env::var_os("ZAPRET_TEST_ENGINE").is_some() {
+            assert_eq!(native_count, count, "exhaustive native parser coverage");
+        }
+        eprintln!("Verified {count} compatible recipes (both auto-hostlist modes, relative and spaced paths); native parser dry-runs: {native_count}");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// The `--new=<slug>` section span of a built argument list.

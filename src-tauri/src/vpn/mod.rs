@@ -28,6 +28,25 @@ struct Profile {
     node: Value,
 }
 impl Profile {
+    // Opaque process-local revision: detects a replaced profile even if the
+    // displayed name, server address and group remain identical. Never expose
+    // credentials or a reusable unsalted hash of them to the UI.
+    fn revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+        static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        let mut hash = Sha256::new();
+        hash.update(SALT.get_or_init(rand::random::<[u8; 32]>));
+        hash.update(serde_json::to_vec(self).expect("serializable VPN profile"));
+        format!("{:x}", hash.finalize())
+    }
+
+    fn verify_revision(&self, expected: Option<&str>) -> Result<(), String> {
+        if expected.is_some_and(|id| id != self.revision()) {
+            return Err("Профиль VPN изменился; повторите проверку".into());
+        }
+        Ok(())
+    }
+
     fn address(&self) -> Result<(&str, u16), String> {
         let n = &self.node;
         let (host, p) = match self.kind.as_str() {
@@ -203,7 +222,7 @@ pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
                 let address = p.address().ok();
                 let key = json!([group.as_ref().and_then(|g|g.get("key")),p.kind,p.name,address]);
                 let uid = format!("{:x}",Sha256::digest(key.to_string().as_bytes()));
-                json!({"uid":uid,"kind":p.kind,"name":p.name,"group":group})
+                json!({"uid":uid,"revision":p.revision(),"kind":p.kind,"name":p.name,"group":group})
             },
         )
         .collect();
@@ -354,6 +373,7 @@ pub async fn vpn_stop(state: State<'_, AppState>) -> Result<(), String> {
 pub async fn vpn_connect(
     state: State<'_, AppState>,
     id: usize,
+    expected_revision: Option<String>,
     tun: bool,
     domains: Vec<String>,
     processes: Vec<String>,
@@ -375,6 +395,7 @@ pub async fn vpn_connect(
     }
     let list = profiles()?;
     let p = list.get(id).ok_or("Нет профиля")?;
+    p.verify_revision(expected_revision.as_deref())?;
     if p.kind == "MTProto" {
         return Err("MTProto открывается в Telegram".into());
     }

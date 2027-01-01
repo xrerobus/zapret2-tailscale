@@ -111,13 +111,16 @@ export function duoCandidates(full: StrategyProbeResult[], screens: StrategyScre
     if (r.strategy_id.startsWith('kinlay0-')) rows.set(r.strategy_id, r);
   }
   const valid = [...rows.values()].filter(measured);
-  const youtube = valid.filter(r => r.youtube_status === 'operational')
+  const timed=(ms:number|null|undefined):ms is number=>typeof ms==='number' && Number.isFinite(ms) && ms>=0;
+  const youtube = valid.filter(r => r.youtube_status === 'operational' && timed(r.youtube_ms))
     .sort((a,b) => Number('voice_status' in b) - Number('voice_status' in a)
       || (a.youtube_ms ?? Infinity) - (b.youtube_ms ?? Infinity));
-  const discord = valid.filter(r => r.discord_status === 'operational'
-      && (!('voice_status' in r) || r.voice_status === 'operational'))
+  const discordTime=(r:StrategyScreenResult|StrategyProbeResult)=>'voice_status' in r
+    ? ((r.discord_ms??Infinity)+(r.voice_ms??Infinity))/2 : r.discord_ms??Infinity;
+  const discord = valid.filter(r => r.discord_status === 'operational' && timed(r.discord_ms)
+      && (!('voice_status' in r) || (r.voice_status === 'operational' && timed(r.voice_ms))))
     .sort((a,b) => Number('voice_status' in b) - Number('voice_status' in a)
-      || (a.discord_ms ?? Infinity) - (b.discord_ms ?? Infinity));
+      || discordTime(a) - discordTime(b));
   const pairs = youtube.flatMap((yt,i) => discord.flatMap((ds,j) => yt === ds ? [] :
     [{ id: `duo:${yt.strategy_id}:${ds.strategy_id}`, rank: i+j }]));
   return pairs.sort((a,b) => a.rank-b.rank).map(p => p.id);
@@ -251,7 +254,17 @@ function compareGoalResults(a: StrategyProbeResult, b: StrategyProbeResult, goal
 
 
 type ExtraCheck = { gateway_ms:number|null; udp_received:number|null; video_mbps:number|null; video_attempted:boolean; video_status?:string; control_bytes?:number|null;control_ms?:number|null };
-type Trial = StrategyProbeResult & { mean?:number; jitter?:number; samples?:number[]; checks?:ExtraCheck[]; finalist?:boolean; completed?:number };
+type MediaResult = {video:'off'|'disabled'|'played'|'manual'|'unknown'|'failed';voice:'off'|'network'|'unknown'|'both'|'oneway'|'bad';
+  startup_ms:number|null;stalls:number;ping:number|null;loss:number|null;jitter:number|null};
+type Trial = StrategyProbeResult & { mean?:number; jitter?:number; samples?:number[]; checks?:ExtraCheck[]; finalist?:boolean; completed?:number; media?:MediaResult|null };
+
+function mediaPassed(m:MediaResult|null,goal:AutoTuneGoal){
+  // Unknown call statistics are not zero; manual two-way audio is evidence.
+  const within=(value:number|null|undefined,max:number)=>
+    value==null || (Number.isFinite(value) && value>=0 && value<=max);
+  return !!m && (goal==='discord'||m.video==='played'||m.video==='manual'||m.video==='disabled')
+    && (goal==='youtube'||m.voice==='network'||(m.voice==='both' && within(m.ping,200) && within(m.loss,5) && within(m.jitter,60)));
+}
 
 function shortlist(rows: Trial[], goal: AutoTuneGoal, current?:string|null, ratings:Record<string,string>={}) {
   const valid = rows.filter(r=>measured(r)&&r.samples&&probeGoalScore(r,goal)>0);
@@ -301,8 +314,19 @@ function summarizeFinal(rows:StrategyProbeResult[], goal:AutoTuneGoal, checks:Ex
   return out;
 }
 
+function recommendable(row:Trial,goal:AutoTuneGoal,ratings:Record<string,string>){
+  if(row.media!==undefined&&!mediaPassed(row.media,goal))return false;
+  if(!row.samples || !confirmsGoal(row,goal) || extraFailures(row,goal))return false;
+  const rating=ratings[row.strategy_id];
+  if(row.strategy_id.startsWith('duo:'))return rating==='good' && confirmsGoal(row,'all');
+  return !rating || rating==='good' || (goal!=='all' && rating!==goal);
+}
+
 function extraFailures(r:Trial,goal:AutoTuneGoal){
-  return (r.checks??[]).reduce((n,c)=>n+Number(goal!=='youtube'&&c.gateway_ms==null)
+  const checks=r.checks??[];
+  // A missing IPC reply is not a successful diagnostic.
+  const missing=r.finalist?Math.max(0,(goal==='youtube'?2:5)-checks.length):0;
+  return missing+checks.reduce((n,c)=>n+Number(goal!=='youtube'&&c.gateway_ms==null)
     +Number(goal!=='discord'&&c.video_attempted&&c.video_mbps==null),0);
 }
 
@@ -370,6 +394,9 @@ function finalIds(ids: string[], screens: StrategyScreenResult[], confirmed: Set
     .map(r => r.strategy_id);
 }
 
+// Scope cancellation to one invocation, including delayed IPC commands.
+let mediaSequence=0;
+
 export interface UseAutoTuneOptions {
   goal?: AutoTuneGoal;
   onSelectAndStartStrategy?: (strategyId: string) => void;
@@ -417,7 +444,7 @@ export function useAutoTune({
     id: string;
   } | null>(null);
   const [resultNet, setResultNet] = useState<string|null>(null);
-  const [probeResults, setProbeResults] = useState<StrategyProbeResult[] | null>(null);
+  const [probeResults, setProbeResults] = useState<Trial[] | null>(null);
   const [baseline,setBaseline]=useState<StrategyProbeResult>();
   // Keep the measured goal with the results, even if the launch selector changes.
   const [runGoal, setRunGoal] = useState<AutoTuneGoal>(goal);
@@ -431,7 +458,11 @@ export function useAutoTune({
   const autoTuneRunningRef = useRef(false);
   // Navigating away unmounts the only UI that can cancel this loop. Finish
   // the current measurement, then run the normal restore path and release it.
-  useEffect(() => () => { autoTuneCancelRef.current = true; }, []);
+  const mediaRequest=useRef<string|null>(null);
+  useEffect(() => () => {
+    autoTuneCancelRef.current = true;
+    if(mediaRequest.current)void invoke('cancel_media',{requestId:mediaRequest.current}).catch(()=>{});
+  }, []);
 
   // Block classifier hint (§5): offered after an honest auto-tune
   // failure, behind the §5.2 gate in utils/classifier.
@@ -522,9 +553,18 @@ export function useAutoTune({
       candidates = preferCandidate(candidates, network, goal);
       prefs=preferences(networkId,goal);
       setResultNet(networkId);
-      candidates=ordered(candidates,prefs);
       priority = prefs.pin || network?.preferred_strategies?.[goal] || network?.preferred_strategy || undefined;
-      cached=(prefs.history.find(h=>h.mode!=='compare')?.ids??[]).filter(id=>candidates.includes(id)).slice(0,5);
+      const recent=prefs.history.find(h=>h.mode!=='compare')?.ids??[];
+      if(goal==='all' && mode!=='compare' && duoEnabled()){
+        const approved=prefs.lastPair&&prefs.ratings[prefs.lastPair]==='good'?prefs.lastPair:undefined;
+        const recipes=[...new Set([approved,priority,...recent].filter((id):id is string=>!!id && id.startsWith('duo:')))];
+        if(recipes.length){
+          const valid=await invoke<string[]>('compatible_duos',{ids:recipes});
+          candidates=[...new Set([...valid,...candidates])];
+        }
+      }
+      candidates=ordered(candidates,prefs);
+      cached=recent.filter(id=>candidates.includes(id)).slice(0,5);
       if(mode==='compare'){
         const pair=read<string[]>('pair',[]);
         const installed=await installedCandidates(pair);
@@ -567,6 +607,22 @@ export function useAutoTune({
     // same failure on the finalists.
     let aborted = false;
     let earlyWinner = false;
+    // Rejected IPC and returned error results must stop the same fatal failures.
+    const handleProbeFailure=(error:string|null|undefined)=>{
+      if(!error)return;
+      if(/\bNETWORK_[A-Z_]+\b/.test(error)){
+        reportError(t.network.changed);
+        aborted=true;
+      }else if(/\b(?:ENGINE_CHANGED|APP_EXITING|PROBE_BUSY)\b/.test(error)){
+        aborted=true;
+      }else if(error.includes('SVC_UNREACHABLE')){
+        reportError(error);
+        aborted=true;
+      }else if(error.includes('ADMIN_REQUIRED')){
+        reportError(t.adminGate.message);
+        aborted=true;
+      }
+    };
     const probeOnce = async (id: string, reuseRunning: boolean): Promise<boolean> => {
       confirmed.add(id);
       try {
@@ -578,27 +634,19 @@ export function useAutoTune({
         }
         results.push(res);
         owned = afterProbe(owned, res);
-        if (res.error === 'ENGINE_CHANGED' || res.error === 'APP_EXITING' || res.error?.startsWith('NETWORK_')) {
-          if (res.error?.startsWith('NETWORK_')) reportError(t.network.changed);
-          aborted = true;
-        }
-        else if (res.error?.includes("SVC_UNREACHABLE")) {
-          reportError(res.error);
-          aborted = true;
-        } else if (res.error?.includes("ADMIN_REQUIRED")) {
-          reportError(t.adminGate.message);
-          aborted = true;
-        }
+        handleProbeFailure(res.error);
         return !aborted && confirmsGoal(res, goal);
       } catch (err) {
         console.error("Probe error:", err);
+        const message=formatErrorMessage(err);
+        handleProbeFailure(message);
         results.push({
           strategy_id: id, engine_pid: null, strategy_name: id,
           youtube_status: "blocked", youtube_ms: null,
           discord_status: "blocked", discord_ms: null,
           voice_status: "blocked", voice_ms: null,
           score: 0, average_ping_ms: null, engine_running: false,
-          error: formatErrorMessage(err),
+          error: message,
         });
         return false;
       }
@@ -675,24 +723,8 @@ export function useAutoTune({
           }
           screened.push(res);
           owned = afterProbe(owned, res);
-          if (res.error === 'ENGINE_CHANGED' || res.error === 'APP_EXITING' || res.error?.startsWith('NETWORK_')) {
-            if (res.error?.startsWith('NETWORK_')) reportError(t.network.changed);
-            aborted = true;
-            break;
-          }
-          if (res.error && res.error.includes("SVC_UNREACHABLE")) {
-            // Linux: the engine lives in zapret2-svc and the GUI could
-            // not reach it. Report the probe's own message, not the
-            // admin gate text — there is no admin flow on Linux.
-            reportError(res.error);
-            aborted = true;
-            break;
-          }
-          if (res.error && res.error.includes("ADMIN_REQUIRED")) {
-            reportError(t.adminGate.message);
-            aborted = true;
-            break;
-          }
+          handleProbeFailure(res.error);
+          if(aborted)break;
           // Confirm while the screened process is still running. Limit
           // early work so difficult networks retain the ranked fallback.
           if (quick && confirmed.size < AUTO_TUNE_EARLY_CONFIRM_LIMIT && isViableScreen(res, goal)) {
@@ -710,6 +742,8 @@ export function useAutoTune({
           }
         } catch (err) {
           console.error("Screen error:", err);
+          const message=formatErrorMessage(err);
+          handleProbeFailure(message);
           screened.push({
             strategy_id: id,
             engine_pid: null,
@@ -719,7 +753,7 @@ export function useAutoTune({
             discord_status: 'blocked',
             discord_ms: null,
             engine_running: false,
-            error: formatErrorMessage(err),
+            error: message,
           });
         }
       }
@@ -738,14 +772,15 @@ export function useAutoTune({
         if (aborted || (quick && perfect)) break;
       }
       if (!aborted && !autoTuneCancelRef.current && !manual && goal === 'all' && duoEnabled()) {
-        const ids = duoCandidates(results, screened);
-        const pairs = ids.length ? await invoke<string[]>('compatible_duos', { ids }) : [];
+        const ids = duoCandidates(results, screened).filter(id=>!confirmed.has(id));
+        const pairs = ids.length ? await invoke<string[]>('compatible_duos', { ids, distinct:true }) : [];
         for (const [index, id] of pairs.entries()) {
           if (!await canContinue()) { aborted = true; break; }
           const names = id.split(':').slice(1).map(key => screened.find(s => s.strategy_id === key)?.strategy_name ?? key);
           setAutoTuneProgress({ phase: 'duo', index: index+1, total: pairs.length, id: names.join(' + ') });
           probedAny = true;
-          if (await confirmCandidate(id, false) || aborted) break;
+          const perfect = await confirmCandidate(id, false);
+          if (aborted || (quick && perfect)) break;
         }
       }
       if(!aborted && !autoTuneCancelRef.current && !quick){
@@ -770,7 +805,7 @@ export function useAutoTune({
             await probeOnce(id,false);
             const row=results.pop()!;
             group.rows.push(row);
-            if(!aborted && measured(row) && row.engine_pid && (round===0 || round===4)){
+            if(!aborted && measured(row) && row.engine_pid && (goal!=='youtube' || round===0 || round===4)){
               const checks=await invoke<ExtraCheck>('finalist_diagnostics',{strategyId:id,pid:row.engine_pid,networkId,
                 withVideo:round===0 && goal!=='discord' && !read<boolean>('skipVideo',false)});
               if(checks)group.checks.push(checks);
@@ -781,6 +816,31 @@ export function useAutoTune({
           const row=summarizeFinal(group.rows,goal,group.checks);
           results[results.findIndex(r=>r.strategy_id===id)]=row;
           if(id===original)setBaseline(row);
+        }
+        const manualVoice=goal!=='youtube' && read('manualVoice',false);
+        const liveVideo=goal!=='discord' && read('mediaCheck',true);
+        if(!aborted && (liveVideo||manualVoice)){
+          const leaders=rankTrials(results.filter(r=>r.finalist&&recommendable(r,goal,prefs.ratings)),goal,true);
+          // A failed or skipped live check must never promote an untested runner-up.
+          for(const row of results)row.media=null;
+          const leader=leaders[0];
+          if(leader && await canContinue()){
+            const id=leader.strategy_id;
+            const mediaGoal=manualVoice?(liveVideo?'all':'discord'):'youtube';
+            setAutoTuneProgress({phase:'final',index:1,total:1,id:leader.strategy_name+' · '+(mediaGoal==='all'?'YouTube / Discord':liveVideo?'YouTube':'Discord')+' ↗'});
+            const ready=await probeOnce(id,false);
+            const current=results.pop()!;
+            if(ready && current.engine_pid && await canContinue()){
+              const requestId=Date.now().toString(36)+'-'+(++mediaSequence).toString(36);
+              mediaRequest.current=requestId;
+              try{
+                const media=await invoke<MediaResult|null>('check_media',{strategyId:id,pid:current.engine_pid,goal:mediaGoal,networkId,chrome:read('mediaChrome',true),requestId});
+                leader.media=media && !manualVoice && goal==='all' && media.voice==='off'
+                  ? {...media,voice:'network'} : media && !liveVideo && goal==='all'
+                    ? {...media,video:'disabled'} : media;
+              }finally{mediaRequest.current=null}
+            }
+          }
         }
       }
     } catch (err) {
@@ -809,7 +869,7 @@ export function useAutoTune({
       }
       // Only a completed search can update the network, after restoration.
       if (!aborted && !autoTuneCancelRef.current && networkId && selectionToken && mode!=='compare') {
-        const eligible = results.filter(r => (!results.some(x=>x.finalist)||r.finalist) && r.samples && confirmsGoal(r, goal) && !extraFailures(r,goal));
+        const eligible = results.filter(r => (!results.some(x=>x.finalist)||r.finalist) && recommendable(r,goal,prefs.ratings));
         if (eligible.length) {
           const stable = rankTrials(eligible, goal, true)[0].strategy_id;
           const fast = rankTrials(eligible, goal, false)[0].strategy_id;
@@ -830,7 +890,8 @@ export function useAutoTune({
       else {
         // The results panel is hidden during the run. Publish once after
         // restoration, retaining first-round errors if nobody qualified.
-        const top=rankTrials(results.filter(r=>measured(r)&&r.samples&&confirmsGoal(r,goal)&&!extraFailures(r,goal)),goal,true);
+        const hasFinalists=results.some(r=>r.finalist);
+        const top=rankTrials(results.filter(r=>(!hasFinalists||r.finalist)&&recommendable(r,goal,prefs.ratings)),goal,true);
         const best=top.find(r=>!results.some(x=>x.finalist)||r.finalist);
         if(networkId && best){
           const quick=rankTrials(top.filter(r=>!best.finalist||r.finalist),goal,false)[0];
@@ -851,12 +912,21 @@ export function useAutoTune({
 
   const handleCancelAutoTune = useCallback(() => {
     autoTuneCancelRef.current = true;
+    if(mediaRequest.current)void invoke('cancel_media',{requestId:mediaRequest.current}).catch(()=>{});
     setIsAutoTuneModalOpen(false);
   }, []);
 
   const sortedProbeResults = React.useMemo(() => rankTrials((probeResults ?? [])
     .filter(r => !r.strategy_id.startsWith('duo:') || confirmsGoal(r,'all')), runGoal, true), [probeResults, runGoal]);
-  const competing=sortedProbeResults.some(r=>r.finalist)?sortedProbeResults.filter(r=>r.finalist):sortedProbeResults;
+  const [,refreshFeedback]=useState(0);
+  React.useEffect(()=>{
+    const refresh=()=>refreshFeedback(n=>n+1);
+    window.addEventListener('tune175',refresh);
+    return ()=>window.removeEventListener('tune175',refresh);
+  },[]);
+  const ratings=preferences(resultNet,runGoal).ratings;
+  const hasFinalists=probeResults?.some(r=>r.finalist);
+  const competing=sortedProbeResults.filter(r=>(!hasFinalists||r.finalist)&&recommendable(r,runGoal,ratings));
   const fastest = rankTrials(competing, runGoal, false).find(r => measured(r) && r.samples && probeGoalScore(r,runGoal) > 0);
   const duoAttempts = probeResults?.filter(r => r.strategy_id.startsWith('duo:')) ?? [];
   const autoTuneWinner = competing.find(r => measured(r) && r.samples && probeGoalScore(r, runGoal) > 0) ?? null;
@@ -933,7 +1003,7 @@ export function useAutoTune({
                 {!!duoAttempts.length && <div role="status" className="mt-3 rounded-panel border border-line bg-cardin p-3 text-xs text-ink2">
                   <Sparkles className="mr-1 inline text-sun2" size={14}/>
                   {duoAttempts.some(r => confirmsGoal(r,'all'))
-                    ? ({ru:'Комбинация прошла все три проверки. Проверьте видео и голосовой канал после запуска.',uk:'Комбінація пройшла три перевірки. Перевірте відео та голосовий канал.',en:'Combination passed all three checks. Try video and voice after starting.'})[language]
+                    ? ({ru:'Ответили сайт YouTube, API и CDN Discord. Проверьте воспроизведение и голос вручную. Только пары с отзывом «Отлично» на этой сети могут победить.',uk:'Відповіли сайт YouTube, API та CDN Discord. Перевірте відео й голос вручну. Перемогти можуть лише пари з відгуком «Чудово» в цій мережі.',en:'YouTube web, Discord API and CDN responded. Check video and voice manually. Only pairs rated “Works well” on this network can win.'})[language]
                     : ({ru:'Ни одна комбинация не прошла все проверки. Ниже обычные стратегии.',uk:'Жодна комбінація не пройшла всі перевірки.',en:'No combination passed every check. Showing individual strategies.'})[language]}
                 </div>}
                 <p className="mt-2 text-[11px] leading-relaxed text-ink4">{t.diagnostics.autoTuneScope}</p>
@@ -1001,7 +1071,9 @@ export function useAutoTune({
 
                 <div className="mt-3 space-y-2 max-h-72 overflow-y-auto pr-1">
                   {!autoTuneWinner && !offerClassifier && (
-                    <p className="text-xs text-ink3">{evidence?.length ? t.diagnostics.autoTuneUnmeasured : t.diagnostics.autoTuneEmpty}</p>
+                    <p className="text-xs text-ink3">{sortedProbeResults.some(measured)
+                      ? ({ru:'Нет подтверждённого победителя. Доступна ручная проверка.',uk:'Немає підтвердженого переможця. Доступна ручна перевірка.',en:'No confirmed winner. Test a preset manually.'})[language]
+                      : evidence?.length ? t.diagnostics.autoTuneUnmeasured : t.diagnostics.autoTuneEmpty}</p>
                   )}
                   {!sortedProbeResults.length && screenResults?.map(res => (
                     <div key={res.strategy_id} className="rounded-panel border border-raise bg-cardin/40 p-3 text-xs">
@@ -1027,8 +1099,16 @@ export function useAutoTune({
                               : "border-raise bg-cardin/40 opacity-70"
                         }`}
                       >
+                        {res.media && <div className="text-ink2 mb-2">
+                          {res.media.video!=='off' && res.media.video!=='disabled' && <div>YouTube · {language==='ru'?{played:'видео и перемотка прошли',manual:'подтверждено вручную',unknown:'нет данных',failed:'не работает'}[res.media.video]:res.media.video} · {res.media.startup_ms??'—'} ms · ⏸ {res.media.stalls}</div>}
+                          {res.media.voice==='network' ? <div>Discord · {({ru:'проверено соединение, звук не проверялся',uk:'перевірено з’єднання, звук не перевірявся',en:'connectivity tested, call audio unverified'})[language]}</div> :
+                            res.media.voice!=='off' && <div>Discord · {language==='ru'?{both:'звук в обе стороны',oneway:'звук в одну сторону',bad:'сбои',unknown:'нет данных'}[res.media.voice]:res.media.voice} · RTT {res.media.ping??'—'} ms · loss {res.media.loss??'—'}% · jitter {res.media.jitter??'—'} ms</div>}
+                        </div>}
                         {res.checks?.length ? <div className="text-ink3 mb-2">
                           WS {res.checks.map(c=>c.gateway_ms??'×').join(' / ')} ms · STUN {res.checks.map(c=>c.udp_received==null?'—':c.udp_received+'/5').join(' · ')}
+                          {runGoal!=='youtube' && res.checks.some(c=>c.udp_received===0) && <div className="text-sun2">
+                            {({ru:'В одном из раундов нет ответов UDP от Google STUN. Проверьте голос в Discord вручную.',uk:'В одному з раундів немає відповідей UDP від Google STUN. Перевірте голос у Discord вручну.',en:'Google STUN returned no UDP replies in at least one round. Check Discord voice manually.'})[language]}
+                          </div>}
                           {res.checks[0].video_status!=='off' && <div>
                             Googlevideo · {res.checks[0].video_mbps!=null ? res.checks[0].video_mbps.toFixed(1)+' Mbps'
                               : res.checks[0].video_status==='no_url'
@@ -1078,6 +1158,7 @@ export function useAutoTune({
                           <button
                             type="button"
                             onClick={() => {
+                              if(res.strategy_id.startsWith('duo:'))change(resultNet,runGoal,{lastPair:res.strategy_id});
                               onSelectAndStartStrategy(res.strategy_id);
                               setIsAutoTuneModalOpen(false);
                             }}
