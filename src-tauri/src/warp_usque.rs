@@ -140,7 +140,8 @@ fn valid_account_config(v: &serde_json::Value, zero_trust: bool) -> bool {
 fn team_token(input: &str, team: &str) -> Result<String, String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let raw = input.trim();
-    let invalid = || "Invalid or expired Zero Trust token. Open the team login again.".to_owned();
+    let raw = raw.strip_prefix("token=").unwrap_or(raw).trim();
+    let invalid = || "WARP_TOKEN_INVALID".to_owned();
     if !valid_team(team) || raw.len() > 16384 {
         return Err(invalid());
     }
@@ -191,7 +192,7 @@ fn team_token(input: &str, team: &str) -> Result<String, String> {
         if iss.contains(".cloudflareaccess.com")
             && iss.trim_end_matches('/') != format!("https://{team}.cloudflareaccess.com")
         {
-            return Err("Token belongs to a different Zero Trust organization".into());
+            return Err("WARP_TOKEN_WRONG_ORG".into());
         }
     }
     if let Some(exp) = claims["exp"].as_u64() {
@@ -200,7 +201,7 @@ fn team_token(input: &str, team: &str) -> Result<String, String> {
             .map_err(|_| invalid())?
             .as_secs();
         if exp <= now {
-            return Err(invalid());
+            return Err("WARP_TOKEN_EXPIRED".into());
         }
     }
     Ok(token)
@@ -1361,6 +1362,7 @@ mod tests {
         };
         let token = jwt(r#"{"iss":"https://team-1.cloudflareaccess.com","exp":4102444800}"#);
         assert_eq!(team_token(&token, "team-1").unwrap(), token);
+        assert_eq!(team_token(&format!("token={token}"), "team-1").unwrap(), token);
         assert_eq!(
             team_token(
                 &format!("com.cloudflare.warp://team-1/auth?token={token}"),
@@ -1379,9 +1381,9 @@ mod tests {
             let error = team_token(&callback, "team-1").unwrap_err();
             assert!(!error.contains(&token));
         }
-        assert!(team_token(&token, "team-2").is_err());
+        assert_eq!(team_token(&token, "team-2").unwrap_err(), "WARP_TOKEN_WRONG_ORG");
         let expired = jwt(r#"{"exp":1}"#);
-        assert!(team_token(&expired, "team-1").is_err());
+        assert_eq!(team_token(&expired, "team-1").unwrap_err(), "WARP_TOKEN_EXPIRED");
         assert!(team_token(
             &format!("com.cloudflare.warp://a/?token={token}&token={token}"),
             "team-1"

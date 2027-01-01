@@ -625,6 +625,9 @@ export interface Translations {
     teamRegister: string;
     teamConsent: string;
     teamFailed: string;
+    teamExpired: string;
+    teamWrongOrg: string;
+    teamInvalid: string;
     teamPrivacy: string;
     forgetTeam: string;
     forgetTeamConfirm: string;

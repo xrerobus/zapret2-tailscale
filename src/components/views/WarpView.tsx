@@ -55,6 +55,7 @@ export const WarpView: React.FC = () => {
   const [httpPort, setHttpPort] = useState("8000");
   const [teamDraft, setTeamDraft] = useState("");
   const tokenInput = useRef<HTMLInputElement>(null);
+  const consentedTeam = useRef<string | null>(null);
   const [portsSaved, setPortsSaved] = useState(false);
   const dirty = useRef(false);
   const mounted = useRef(true);
@@ -157,20 +158,33 @@ export const WarpView: React.FC = () => {
   const selectTeam = () => void run("account", async () => {
     if (!teamValid) return;
     await invoke("warp_usque_select_account", { team: teamName });
+    consentedTeam.current = null;
     if (tokenInput.current) tokenInput.current.value = "";
   });
+  const confirmTeam = () => {
+    if (!status?.team) return false;
+    if (consentedTeam.current === status.team) return true;
+    if (!window.confirm(w.teamConsent)) return false;
+    consentedTeam.current = status.team;
+    return true;
+  };
   const signIn = () => {
-    if (!status?.team || accountDisabled) return;
+    if (!status?.team || accountDisabled || !confirmTeam()) return;
     void run("login", () => invoke("warp_usque_team_login", { team: status.team }));
   };
   const registerTeam = () => {
     const field = tokenInput.current;
     const jwt = field?.value.trim();
-    if (!field || !jwt || !status?.team || accountDisabled || !window.confirm(w.teamConsent)) return;
+    if (!field || !jwt || !status?.team || accountDisabled || !confirmTeam()) return;
     field.value = "";
+    consentedTeam.current = null; // Consent applies to this registration attempt only.
     void run("team-register", async () => {
       try { await invoke("warp_usque_team_register", { team: status.team, jwt }); }
-      catch { throw new Error(w.teamFailed); } // Never render the token or raw IPC errors.
+      catch (error) {
+        // Only map exact, non-secret codes. Never render raw IPC errors or tokens.
+        const code = typeof error === 'string' ? error : '';
+        throw new Error(code === 'WARP_TOKEN_EXPIRED' ? w.teamExpired : code === 'WARP_TOKEN_WRONG_ORG' ? w.teamWrongOrg : code === 'WARP_TOKEN_INVALID' ? w.teamInvalid : w.teamFailed);
+      }
     });
   };
   const portsValid = validWarpPorts(socksPort, httpPort);
@@ -258,7 +272,7 @@ export const WarpView: React.FC = () => {
         </div>
         <div className="warp-actions">
           <button type="button" className="t-btn t-btn-ghost" disabled={accountDisabled || !status?.team}
-            onClick={() => run("account", () => invoke("warp_usque_select_account", { team: null }))}>
+            onClick={() => { consentedTeam.current = null; void run("account", () => invoke("warp_usque_select_account", { team: null })); }}>
             {w.personalAccount}{status?.personal_registered ? " ✓" : ""}
           </button>
           <label className="warp-account-field">
