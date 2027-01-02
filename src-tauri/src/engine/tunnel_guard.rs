@@ -69,7 +69,7 @@ fn parse_warp_lease(value: &str) -> io::Result<(Ipv4Addr, WarpTransport)> {
     };
     Ok((address.parse().map_err(io::Error::other)?, transport))
 }
-fn apply(args: &mut Vec<String>, ip: Ipv4Addr, transport: WarpTransport) -> io::Result<()> {
+pub(crate) fn apply(args: &mut Vec<String>, ip: Ipv4Addr, transport: WarpTransport) -> io::Result<()> {
     let protocol = match transport {
         WarpTransport::Quic => "udp",
         WarpTransport::Http2 => "tcp",

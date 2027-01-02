@@ -1,7 +1,7 @@
 name: Windows 175 verification
 on:
   push:
-    branches: [qa/windows-175, qa/smart-browser]
+    branches: [qa/windows-175, qa/smart-browser, qa/warp-coexistence-175]
 permissions:
   contents: read
 jobs:
@@ -68,6 +68,7 @@ jobs:
           $env:ZAPRET_TEST_ALL_DUOS = '1'
           $env:ZAPRET_TEST_ENGINE = (Resolve-Path bin/winws2.exe).Path
           cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor duo_preserves -- --nocapture
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-supervisor warp_exp1_filter_preserves_profiles_and_native_parser -- --nocapture
       - name: TUN crash, routing and DNS
         if: matrix.suite == 'tests'
         timeout-minutes: 8

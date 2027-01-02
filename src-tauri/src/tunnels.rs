@@ -354,6 +354,9 @@ pub struct Session {
     pub(crate) job: JobObject,
     pub pause: Option<Pause>,
     pub warp_restore: Option<Pause>,
+    // Used to avoid restarting a live bypass that never acquired the new filter.
+    pub warp_original_pid: Option<u32>,
+    pub warp_filter_reloaded: bool,
     pub port: u16,
 }
 impl Session {
@@ -368,6 +371,8 @@ impl Session {
             job: JobObject::create().map_err(|e| e.to_string())?,
             pause: None,
             warp_restore: None,
+            warp_original_pid: None,
+            warp_filter_reloaded: false,
             port: 0,
         })
     }
@@ -609,6 +614,33 @@ pub fn config(
     out
 }
 
+fn named_engine_running(v: &crate::engine::supervisor::SupervisorStatus, id: &str) -> bool {
+    v.state == SupervisorState::Running && !v.active_custom_args &&
+        v.active_strategy.as_deref() == Some(id) && v.pid.is_some_and(|p| p > 0) &&
+        !v.exit_guard.exit_node_active && v.exit_guard.last_error.is_none() && !v.exit_guard.paused && !v.exit_guard.resume_pending
+}
+
+/// A successful start IPC can precede a child exit. Require a stable PID from two
+/// fresh reads before certifying that WARP and the requested bypass coexist.
+async fn await_named_engine(s: &AppState, id: &str) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut previous = None;
+        loop {
+            let v = snapshot(s).await?;
+            if named_engine_running(&v,id) {
+                if previous == v.pid { return Ok(()); }
+                previous=v.pid;
+            } else {
+                if v.exit_guard.exit_node_active || v.exit_guard.last_error.is_some() || v.exit_guard.paused || v.exit_guard.resume_pending {
+                    return Err("Zapret start superseded by Exit Node".to_owned());
+                }
+                previous=None;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }).await.map_err(|_| "Zapret did not stay running after filter reload".to_owned())?
+}
+
 // Rebuild the live WinDivert filter only for a named, reproducible strategy.
 pub async fn reload_filter(
     s: &AppState,
@@ -626,7 +658,11 @@ pub async fn reload_filter(
     let b = s.backend.read().clone();
     *rev = rev.wrapping_add(1);
     b.stop().await?;
-    if let Err(error) = b.start(Some(id.clone()), None).await {
+    let start = match b.start(Some(id.clone()), None).await {
+        Ok(()) => await_named_engine(s,&id).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = start {
         // A combined filter can be rejected, for example when the original
         // preset already points at an external raw filter. Restore it alone.
         if let Some(session) = installing {
@@ -639,9 +675,10 @@ pub async fn reload_filter(
                 && !current.exit_guard.paused
                 && !current.exit_guard.resume_pending
             {
-                b.start(Some(id), None).await.map_err(|restore| {
+                b.start(Some(id.clone()), None).await.map_err(|restore| {
                     format!("{error}. Не удалось восстановить стратегию: {restore}")
                 })?;
+                await_named_engine(s,&id).await.map_err(|restore| format!("{error}; Zapret rollback: {restore}"))?;
             }
         }
         return Err(error);

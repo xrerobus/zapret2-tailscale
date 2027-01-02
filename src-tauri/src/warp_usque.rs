@@ -608,8 +608,8 @@ impl WarpUsqueManager {
         }
     }
 
-    fn take_proxy_restore(&self) -> Option<Pause> {
-        self.inner.lock().session.as_mut()?.warp_restore.take()
+    fn take_proxy_cleanup(&self) -> Option<WarpFilterCleanup> {
+        self.inner.lock().session.as_mut().map(WarpFilterCleanup::take)
     }
 
     pub async fn stop(&self) -> Option<Pause> {
@@ -638,7 +638,7 @@ impl WarpUsqueManager {
             .is_some_and(Session::dead);
         if died || (self.tun() && blocked(s).await) {
             let proxy = !self.tun();
-            let backup = self.take_proxy_restore();
+            let filter = self.take_proxy_cleanup();
             let cause = if died {
                 "Процесс WARP завершился"
             } else {
@@ -647,7 +647,7 @@ impl WarpUsqueManager {
             let cleanup = if let Some(p) = self.stop().await {
                 p.resume(s, *rev).await
             } else if proxy {
-                restore_proxy_filter(s, rev, backup).await
+                restore_proxy_filter(s, rev, filter.unwrap_or_default()).await
             } else {
                 Ok(())
             };
@@ -876,9 +876,29 @@ async fn verify_warp(
     Err("Cloudflare trace не подтвердил warp=on".into())
 }
 
+#[derive(Default)]
+struct WarpFilterCleanup {
+    original_pid: Option<u32>,
+    reloaded: bool,
+    backup: Option<Pause>,
+}
+impl WarpFilterCleanup {
+    fn take(ss: &mut Session) -> Self {
+        Self { original_pid: ss.warp_original_pid, reloaded: ss.warp_filter_reloaded,
+            backup: ss.warp_restore.take() }
+    }
+}
+
+fn proxy_filter_needs_reload(reloaded: bool, original: Option<u32>, current: Option<u32>) -> bool {
+    // When the proxy was verified without a restart, the original child never
+    // consumed the lease. Do not disturb it merely because WARP stops.
+    current.is_some() && (reloaded || current != original)
+}
+
 /// Clean up an exclusion even after a failed restart. Never restart a
 /// custom/manual strategy or override a newly selected Exit Node.
-async fn restore_proxy_filter(s: &AppState, rev: &mut u32, backup: Option<Pause>) -> Result<(), String> {
+async fn restore_proxy_filter(s: &AppState, rev: &mut u32, cleanup: WarpFilterCleanup) -> Result<(), String> {
+    let WarpFilterCleanup { original_pid, reloaded, backup } = cleanup;
     let before = match snapshot(s).await {
         Ok(v) => v,
         Err(error) => return match backup {
@@ -893,6 +913,10 @@ async fn restore_proxy_filter(s: &AppState, rev: &mut u32, backup: Option<Pause>
         if let Some(p) = backup {
             return p.resume(s, *rev).await;
         }
+        return Ok(());
+    }
+    if before.active_custom_args || !proxy_filter_needs_reload(reloaded, original_pid, before.pid) {
+        return Ok(());
     }
     // The filter reload itself can return before the engine's first
     // failure is observed. Preserve whichever named strategy was actually
@@ -914,13 +938,13 @@ async fn restore_proxy_filter(s: &AppState, rev: &mut u32, backup: Option<Pause>
 }
 
 async fn cleanup_session(s: &AppState, rev: &mut u32, mut ss: Session) -> Result<(), String> {
-    let backup = ss.warp_restore.take();
+    let filter = WarpFilterCleanup::take(&mut ss);
     if let Some(pause) = ss.stop().await {
         pause.resume(s, *rev).await
     } else {
         // Session::stop has dropped the WARP lease. Rebuild the live filter
-        // without the exclusion before trying another transport.
-        restore_proxy_filter(s, rev, backup).await
+        // without the exclusion only if a running child consumed it.
+        restore_proxy_filter(s, rev, filter).await
     }
 }
 
@@ -952,6 +976,7 @@ async fn start_attempt(
     transport: WarpTransport,
     ip: Ipv4Addr,
     request_id: Option<&str>,
+    install_filter: bool,
 ) -> Result<Session, AttemptFailure> {
     w.check_cancelled(request_id)
         .map_err(AttemptFailure::fatal)?;
@@ -964,13 +989,27 @@ async fn start_attempt(
     .map_err(AttemptFailure::fatal)?;
     let baseline = snapshot(state).await.map_err(AttemptFailure::fatal)?;
     let mut ss = Session::new().map_err(AttemptFailure::fatal)?;
-    // Even for TUN, prove the local proxy works before pausing the engine
-    // or writing any routes. This lease excludes exactly the active endpoint.
+    // The lease reserves the precise endpoint for any *future* bypass start.
+    // First try SOCKS/HTTP with the running bypass untouched. Only a failed
+    // verified connection warrants rebuilding the WinDivert filter.
     ss.lease = Some(acquire_warp(ip, transport).map_err(|e| AttemptFailure::fatal(e.to_string()))?);
-    reload_filter(state, rev, Some(&mut ss))
-        .await
-        .map_err(AttemptFailure::fatal)?;
+    ss.warp_original_pid = baseline.pid;
     ss.warp_restore = Pause::remember(&baseline, *rev);
+    if install_filter {
+        ss.warp_filter_reloaded = baseline.state == crate::engine::SupervisorState::Running;
+        let reload=reload_filter(state,rev,Some(&mut ss)).await;
+        ss.warp_restore=Pause::remember(&baseline,*rev);
+        if let Err(error)=reload {
+            // reload_filter may already have released the failed lease and
+            // restored the old engine. Avoid a second unnecessary restart.
+            if ss.lease.is_none() {
+                ss.warp_filter_reloaded=false;
+                ss.warp_original_pid=snapshot(state).await.ok().and_then(|v|v.pid);
+            }
+            let cleanup=cleanup_session(state,rev,ss).await;
+            return Err(AttemptFailure::after_cleanup(error,cleanup,false));
+        }
+    }
     let local_result = async {
         w.check_cancelled(request_id)?;
         let path = w.config_path();
@@ -988,6 +1027,15 @@ async fn start_attempt(
         )
         .await??;
         verify_warp(w, request_id, Some(&proxy_url(prefs.mode, port))).await?;
+        if !tun && baseline.state == crate::engine::SupervisorState::Running {
+            let after=snapshot(state).await?;
+            if after.state != crate::engine::SupervisorState::Running ||
+                !after.pid.is_some_and(|pid|pid>0) ||
+                after.active_strategy != baseline.active_strategy ||
+                after.active_custom_args != baseline.active_custom_args {
+                return Err("WARP verified, but the original Zapret strategy is no longer running".into());
+            }
+        }
         if ss.dead() {
             return Err("Процесс WARP завершился".into());
         }
@@ -1038,6 +1086,10 @@ async fn start_attempt(
     Ok(ss)
 }
 
+fn proxy_filter_attempts(tun: bool) -> &'static [bool] {
+    if tun { &[true] } else { &[false, true] }
+}
+
 async fn connect_warp(
     state: &AppState,
     rev: &mut u32,
@@ -1069,7 +1121,15 @@ async fn connect_warp(
         return Err("TUN требует sing-box-lx и права администратора".into());
     }
     let mut errors = Vec::new();
-    for transport in [WarpTransport::Quic, WarpTransport::Http2] {
+    for &install_filter in proxy_filter_attempts(tun) {
+        if install_filter && !tun {
+            // No reason to disturb a stopped, custom or Exit-Node-paused engine.
+            let v=snapshot(state).await?;
+            if v.state != crate::engine::SupervisorState::Running || v.active_custom_args ||
+                v.active_strategy.is_none() || v.exit_guard.exit_node_active || v.exit_guard.paused ||
+                v.exit_guard.resume_pending { break; }
+        }
+        for transport in [WarpTransport::Quic, WarpTransport::Http2] {
         let label = if transport == WarpTransport::Quic {
             "HTTP/3"
         } else {
@@ -1079,14 +1139,13 @@ async fn connect_warp(
             errors.push(format!("{label}: неверный IPv4 endpoint"));
             continue;
         };
-        match start_attempt(state, rev, w, &prefs, transport, ip, request_id).await {
+        match start_attempt(state, rev, w, &prefs, transport, ip, request_id, install_filter).await {
             Ok(ss) => return Ok((ss, transport)),
             Err(failure) => {
                 errors.push(format!("{label}: {}", failure.error));
-                if !failure.retry {
-                    break;
-                }
+                if !failure.retry { return Err(errors.join("; ")); }
             }
+        }
         }
     }
     Err(errors.join("; "))
@@ -1157,11 +1216,11 @@ pub async fn warp_usque_stop(
         return Ok(w.view(actual_exit(&state).await));
     }
     let proxy = w.is_running() && !w.tun();
-    let backup = w.take_proxy_restore();
+    let filter = w.take_proxy_cleanup();
     let result = if let Some(p) = w.stop().await {
         p.resume(&state, *rev).await
     } else if proxy {
-        restore_proxy_filter(&state, &mut rev, backup).await
+        restore_proxy_filter(&state, &mut rev, filter.unwrap_or_default()).await
     } else {
         Ok(())
     };
@@ -1290,6 +1349,18 @@ mod tests {
             }
         }
         assert_eq!(proxy_url(WarpMode::Tun, 1081), "socks5h://127.0.0.1:1081");
+    }
+
+    #[test]
+    fn working_proxy_does_not_reload_unchanged_bypass_on_stop() {
+        assert_eq!(proxy_filter_attempts(false), &[false,true]);
+        assert_eq!(proxy_filter_attempts(true), &[true]);
+        assert!(!proxy_filter_needs_reload(false, Some(21), Some(21)));
+        assert!(!proxy_filter_needs_reload(false, None, None));
+        assert!(proxy_filter_needs_reload(true, Some(21), Some(42)));
+        assert!(proxy_filter_needs_reload(false, Some(21), Some(42)));
+        assert!(proxy_filter_needs_reload(false, None, Some(42)));
+        assert!(!proxy_filter_needs_reload(true, Some(21), None));
     }
 
     #[test]

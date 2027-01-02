@@ -5481,6 +5481,38 @@ mod tests {
     }
 
     #[test]
+    fn warp_exp1_filter_preserves_profiles_and_native_parser() {
+        use crate::engine::tunnel_guard::{apply, WarpTransport};
+        for (ip, transport) in [("162.159.197.2", WarpTransport::Quic),
+            ("162.159.198.2", WarpTransport::Http2)] {
+            let original = imported_test_args("kinlay0-exp1", None);
+            let mut args = original.clone();
+            apply(&mut args, ip.parse().unwrap(), transport).unwrap();
+            assert_eq!(args[..original.len()], original[..]);
+            assert_eq!(args.iter().filter(|a| a.starts_with("--wf-raw-filter=")).count(), 1);
+            let raw = args.last().unwrap();
+            assert!(raw.contains(ip));
+            assert!(raw.contains(if transport == WarpTransport::Quic { "udp.DstPort == 443" } else { "tcp.DstPort == 443" }));
+            // Real parser only in disposable GitHub Windows runner. Dry-run
+            // validates the exact combined filter, never opens a live driver.
+            #[cfg(windows)]
+            if std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true")
+                && std::env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted") {
+                if let Some(exe)=std::env::var_os("ZAPRET_TEST_ENGINE") {
+                    use std::os::windows::process::CommandExt;
+                    let mut command=std::process::Command::new(exe);
+                    command.env("__COMPAT_LAYER","RunAsInvoker")
+                        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin"))
+                        .creation_flags(0x08000000).arg("--dry-run").args(&args);
+                    let out=bounded_dry_run(&mut command).expect("EXP1 WARP dry-run");
+                    assert!(out.status.success(), "{} {}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+                    eprintln!("EXP1 WARP {:?} native dry-run passed",transport);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_imported_args_shape_for_all_strategies() {
         let all = crate::engine::imported_strategies::all();
         assert_eq!(
