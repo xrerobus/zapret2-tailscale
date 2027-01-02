@@ -316,17 +316,40 @@ async fn isolated_vm_tun_coexistence() {
     network::wait_interface("Zapret2Tunnel").await.unwrap();
     ss.coexist_lease=Some(crate::engine::tunnel_guard::acquire_tun_coexist(ip).unwrap());
     assert!(crate::engine::tunnel_guard::tun_coexist_ready());
-    let mut args=vec!["--wf-tcp-out=443".to_owned(),"--wf-raw-filter=ip.DstAddr == 192.0.2.200".to_owned()];
+    // Include a genuine, valid desync profile, not an empty engine
+    // invocation. The raw capture is still documentation-IP-only.
+    let mut args = [
+        "--wf-tcp-out=443",
+        "--wf-raw-filter=outbound and ip and ip.DstAddr == 192.0.2.200",
+        "--lua-init=@zapret-lib.lua",
+        "--lua-init=@zapret-antidpi.lua",
+        "--filter-tcp=443",
+        "--payload=tls_client_hello",
+        "--lua-desync=multisplit:pos=2",
+        "--debug=1",
+    ].iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     crate::engine::tunnel_guard::exclusion(&mut args).unwrap();
     // Base raw filter matches a documentation-only destination. The engine
     // opens a real WinDivert handle but cannot intercept the runner's traffic.
     let engine=binary("winws2.exe").expect("pinned winws2");
     let mut command=command(&engine);
-    command.args(&args);
-    let child=launch(&mut command,&ss.job).unwrap();
+    // Capture diagnostics to files (avoid pipe backpressure) and assert
+    // both exact child statuses. Do not recover from a parser/driver error.
+    let stdout = tempfile::NamedTempFile::new().unwrap();
+    let stderr = tempfile::NamedTempFile::new().unwrap();
+    command.args(&args)
+        .stdout(std::process::Stdio::from(stdout.reopen().unwrap()))
+        .stderr(std::process::Stdio::from(stderr.reopen().unwrap()));
+    let child = launch(&mut command, &ss.job).unwrap();
     ss.children.push(child);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!ss.dead(),"WinDivert and sing-box TUN must both remain running");
+    let statuses = ss.children.iter_mut().map(|child| child.try_wait().unwrap()).collect::<Vec<_>>();
+    if statuses.iter().any(Option::is_some) {
+        eprintln!("QA coexist child status: {statuses:?}");
+        eprintln!("QA WinDivert stdout: {}", fs::read_to_string(stdout.path()).unwrap_or_default());
+        eprintln!("QA WinDivert stderr: {}", fs::read_to_string(stderr.path()).unwrap_or_default());
+    }
+    assert!(statuses.iter().all(Option::is_none), "WinDivert and sing-box TUN must both remain running");
     assert_eq!(trace(curl,None).await.as_deref(),Some("mock"),"TUN routing must survive starting WinDivert");
     assert_eq!(trace(curl,Some(port)).await.as_deref(),Some("mock"),"Local VPN proxy must survive starting WinDivert");
     let _=ss.stop().await;
