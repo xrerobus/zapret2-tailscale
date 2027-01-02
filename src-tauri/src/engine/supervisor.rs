@@ -5481,18 +5481,50 @@ mod tests {
         &args[start..end]
     }
 
+    // The engine's --dry-run does NOT compile WinDivert's raw grammar.
+    // Use the pinned DLL's pure helper, never open a driver handle.
+    #[cfg(windows)]
+    fn compile_windivert_filter(exe: &std::ffi::OsStr, filter: &str) {
+        use std::{ffi::{c_char,c_void,CStr,CString}, os::windows::ffi::OsStrExt};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(path: *const u16) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+            fn FreeLibrary(module: *mut c_void) -> i32;
+        }
+        type Compile = unsafe extern "C" fn(*const c_char, i32, *mut c_char, u32,
+            *mut *const c_char, *mut u32) -> i32;
+        let dll=std::path::Path::new(exe).parent().unwrap().join("WinDivert.dll");
+        let wide:Vec<u16>=dll.as_os_str().encode_wide().chain(Some(0)).collect();
+        let input=CString::new(filter).unwrap();
+        unsafe {
+            let module=LoadLibraryW(wide.as_ptr());
+            assert!(!module.is_null(), "Load pinned WinDivert.dll");
+            let proc=GetProcAddress(module,b"WinDivertHelperCompileFilter\0".as_ptr());
+            assert!(!proc.is_null(), "WinDivertHelperCompileFilter export");
+            let compile:Compile=std::mem::transmute(proc);
+            let mut reason=std::ptr::null();
+            let mut pos=0;
+            let ok=compile(input.as_ptr(),0,std::ptr::null_mut(),0,&mut reason,&mut pos);
+            let message=if reason.is_null() { String::new() } else { CStr::from_ptr(reason).to_string_lossy().into_owned() };
+            FreeLibrary(module);
+            assert_ne!(ok,0,"WinDivert rejected filter at {pos}: {message}: {filter}");
+        }
+    }
+
     #[test]
     fn tun_exp1_filter_preserves_profiles_and_native_parser() {
         let original=imported_test_args("kinlay0-exp1",None);
         let mut args=original.clone();
         crate::engine::tunnel_guard::apply_tun(&mut args,42,"192.0.2.1".parse().unwrap()).unwrap();
         assert_eq!(args[..original.len()],original[..]);
-        assert!(args.last().unwrap().contains("ifIdx == 42"));
+        assert!(args.last().unwrap().contains("ifIdx != 42"));
         #[cfg(windows)]
         if matches!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true")) &&
             matches!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted")) {
             if let Some(exe)=std::env::var_os("ZAPRET_TEST_ENGINE") {
                 use std::os::windows::process::CommandExt;
+                compile_windivert_filter(&exe, args.last().unwrap().strip_prefix("--wf-raw-filter=").unwrap());
                 let mut command=std::process::Command::new(exe);
                 command.env("__COMPAT_LAYER","RunAsInvoker")
                     .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin"))
@@ -5516,7 +5548,7 @@ mod tests {
             assert_eq!(args.iter().filter(|a| a.starts_with("--wf-raw-filter=")).count(), 1);
             let raw = args.last().unwrap();
             assert!(raw.contains(ip));
-            assert!(raw.contains(if transport == WarpTransport::Quic { "udp.DstPort == 443" } else { "tcp.DstPort == 443" }));
+            assert!(raw.contains(if transport == WarpTransport::Quic { "udp.DstPort != 443" } else { "tcp.DstPort != 443" }));
             // Real parser only in disposable GitHub Windows runner. Dry-run
             // validates the exact combined filter, never opens a live driver.
             #[cfg(windows)]
@@ -5524,6 +5556,7 @@ mod tests {
                 && std::env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted") {
                 if let Some(exe)=std::env::var_os("ZAPRET_TEST_ENGINE") {
                     use std::os::windows::process::CommandExt;
+                    compile_windivert_filter(&exe, raw.strip_prefix("--wf-raw-filter=").unwrap());
                     let mut command=std::process::Command::new(exe);
                     command.env("__COMPAT_LAYER","RunAsInvoker")
                         .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin"))

@@ -109,7 +109,9 @@ pub fn tun_coexist_ready() -> bool { read_tun_coexist().is_ok() }
 /// outer transport. No system route is changed by this filter.
 pub(crate) fn apply_tun(args:&mut Vec<String>,index:u32,ip:Ipv4Addr)->io::Result<()> {
     parse_tun_lease(&format!("v1:{index}:{ip}"))?;
-    let rule=format!("not (ifIdx == {index} or (ip and (ip.SrcAddr == {ip} or ip.DstAddr == {ip} or (ip.SrcAddr >= 172.29.254.0 and ip.SrcAddr <= 172.29.254.3) or (ip.DstAddr >= 172.29.254.0 and ip.DstAddr <= 172.29.254.3))) or (ipv6 and ((ipv6.SrcAddr >= fdfe:dcba:9876:: and ipv6.SrcAddr <= fdfe:dcba:9876::3) or (ipv6.DstAddr >= fdfe:dcba:9876:: and ipv6.DstAddr <= fdfe:dcba:9876::3))))");
+    // WinDivert's filter language permits negating a field, but not a
+    // parenthesized expression. Write the complementary tests explicitly.
+    let rule=format!("(ifIdx != {index} and (!ip or (ip.SrcAddr != {ip} and ip.DstAddr != {ip} and (ip.SrcAddr < 172.29.254.0 or ip.SrcAddr > 172.29.254.3) and (ip.DstAddr < 172.29.254.0 or ip.DstAddr > 172.29.254.3))) and (!ipv6 or ((ipv6.SrcAddr < fdfe:dcba:9876:: or ipv6.SrcAddr > fdfe:dcba:9876::3) and (ipv6.DstAddr < fdfe:dcba:9876:: or ipv6.DstAddr > fdfe:dcba:9876::3))))");
     append_raw_filter(args,&rule)
 }
 
@@ -136,7 +138,8 @@ pub(crate) fn apply(args: &mut Vec<String>, ip: Ipv4Addr, transport: WarpTranspo
         WarpTransport::Quic => "udp",
         WarpTransport::Http2 => "tcp",
     };
-    let rule=format!("not ({protocol} and ((ip.DstAddr == {ip} and {protocol}.DstPort == 443) or (ip.SrcAddr == {ip} and {protocol}.SrcPort == 443)))");
+    // Explicit complement: keep other protocols, IPv6 and other endpoints.
+    let rule=format!("(!{protocol} or !ip or ((ip.DstAddr != {ip} or {protocol}.DstPort != 443) and (ip.SrcAddr != {ip} or {protocol}.SrcPort != 443)))");
     append_raw_filter(args,&rule)
 }
 fn append_raw_filter(args:&mut Vec<String>,rule:&str)->io::Result<()> {
@@ -159,8 +162,8 @@ mod tests {
         let mut args = vec!["--wf-raw-filter=outbound".into()];
         apply(&mut args, "192.0.2.1".parse().unwrap(), WarpTransport::Quic).unwrap();
         assert_eq!(args.len(), 1);
-        assert!(args[0].contains("(outbound) and not"));
-        assert!(args[0].contains("udp.DstPort == 443"));
+        assert!(args[0].contains("(outbound) and (!udp"));
+        assert!(args[0].contains("udp.DstPort != 443"));
     }
     #[test]
     fn http2_exclusion_is_scoped_to_tcp_endpoint_and_unchanged_legacy_lease() {
@@ -173,7 +176,7 @@ mod tests {
         assert!(parse_warp_lease("tcp:192.0.2.1 or true").is_err());
         let mut args = vec!["--wf-raw-filter=outbound".into()];
         apply(&mut args, ip, WarpTransport::Http2).unwrap();
-        assert_eq!(args[0], "--wf-raw-filter=(outbound) and not (tcp and ((ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443) or (ip.SrcAddr == 192.0.2.1 and tcp.SrcPort == 443)))");
+        assert_eq!(args[0], "--wf-raw-filter=(outbound) and (!tcp or !ip or ((ip.DstAddr != 192.0.2.1 or tcp.DstPort != 443) and (ip.SrcAddr != 192.0.2.1 or tcp.SrcPort != 443)))");
         let mut external = vec!["--wf-raw-filter=@external.txt".into()];
         assert!(apply(&mut external, ip, WarpTransport::Http2).is_err());
         assert_eq!(
@@ -190,10 +193,10 @@ mod tests {
         let mut args=vec!["--wf-raw-filter=outbound".into()];
         apply_tun(&mut args,42,"192.0.2.1".parse().unwrap()).unwrap();
         assert_eq!(args.len(),1);
-        assert!(args[0].contains("(outbound) and not (ifIdx == 42"));
-        assert!(args[0].contains("ip.SrcAddr == 192.0.2.1"));
-        assert!(args[0].contains("ip.DstAddr == 192.0.2.1"));
-        assert!(args[0].contains("ipv6.DstAddr <= fdfe:dcba:9876::3"));
+        assert!(args[0].contains("(outbound) and (ifIdx != 42"));
+        assert!(args[0].contains("ip.SrcAddr != 192.0.2.1"));
+        assert!(args[0].contains("ip.DstAddr != 192.0.2.1"));
+        assert!(args[0].contains("ipv6.DstAddr > fdfe:dcba:9876::3"));
     }
     #[cfg(windows)]
     #[test]
