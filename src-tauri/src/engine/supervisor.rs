@@ -2629,6 +2629,28 @@ impl Supervisor {
         for (index, (slug, profile_args)) in crate::engine::duo::effective_profiles(imported, donor).enumerate() {
             // The first profile already exists. Opening another leaves an empty filter.
             let header = if index == 0 { "name" } else { "new" };
+            // Explicit gaming targets get the existing TCP strategy before
+            // the broad default exclusions, without changing unrelated hosts.
+            // User host/IP exclusions always take precedence.
+            if slug == "domain_tls" {
+                args.push("--new=gaming_tls".into());
+                let gaming_hosts = include_str!("../../../lists/list-gaming.txt").lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect::<Vec<_>>().join(",");
+                assert!(!gaming_hosts.is_empty(), "gaming allowlist must not be empty");
+                args.push(format!("--hostlist-domains={gaming_hosts}"));
+                for arg in profile_args {
+                    if matches!(*arg,
+                        "--hostlist={L}list-general.txt" |
+                        "--hostlist={L}list-general-user.txt" |
+                        "--hostlist-exclude={L}list-exclude.txt") {
+                        continue;
+                    }
+                    if let Some(pos) = arg.find("{L}") {
+                        args.push(format!("{}{}", &arg[..pos], list_path(&arg[pos + 3..])));
+                    } else {
+                        args.push(arg.to_string());
+                    }
+                }
+            }
             args.push(format!("--{header}={slug}"));
             for arg in profile_args {
                 if let Some(pos) = arg.find("{L}") {
@@ -5390,8 +5412,12 @@ mod tests {
                         let donor = Supervisor::build_imported_args(yt, None, &resolve);
                         assert_eq!(&args[..5], &base[..5], "{id}: global capture/init flags");
                         let expected: Vec<_> = ds.profiles.iter().enumerate()
-                            .map(|(i, (slug, _))| format!("--{}={slug}", if i == 0 { "name" } else { "new" }))
-                            .collect();
+                            .flat_map(|(i, (slug, _))| {
+                                let mut sections = Vec::new();
+                                if *slug == "domain_tls" { sections.push("--new=gaming_tls".into()); }
+                                sections.push(format!("--{}={slug}", if i == 0 { "name" } else { "new" }));
+                                sections
+                            }).collect();
                         let actual: Vec<_> = args.iter().filter(|arg| arg.starts_with("--new=") || arg.starts_with("--name=")).cloned().collect();
                         assert_eq!(actual, expected, "{id}: base section order");
                         for (slug, _) in ds.profiles {
@@ -5612,12 +5638,12 @@ mod tests {
                     );
                 }
             }
-            // The .bat game sections are dropped: 9 profiles become 7.
+            // Original broad .bat game sections are dropped; one narrow gaming profile is added.
             let sections: Vec<&String> = args
                 .iter()
                 .filter(|a| a.starts_with("--new=") || a.starts_with("--name="))
                 .collect();
-            assert_eq!(sections.len(), 7, "{}", strat.id);
+            assert_eq!(sections.len(), 8, "{}", strat.id);
             assert!(sections[0].starts_with("--name="));
             assert!(sections[1..].iter().all(|a| a.starts_with("--new=")));
             // Blob completeness: every blob a desync chain references
@@ -5740,6 +5766,36 @@ mod tests {
                 "{} duplicates another strategy's profiles",
                 strat.id
             );
+        }
+    }
+
+    #[test]
+    fn imported_gaming_profile_is_scoped_and_preserves_user_exclusions() {
+        for strategy in crate::engine::imported_strategies::all() {
+            let args = imported_test_args(strategy.id, Some("lists/list-auto.txt"));
+            let gaming = section_of(&args, "gaming_tls");
+            let general = section_of(&args, "domain_tls");
+            assert!(gaming.iter().any(|arg| arg.starts_with("--hostlist-domains=^login.live.com,") && arg.contains("mojang.com") && arg.contains("modrinth.com")));
+            assert!(gaming.contains(&"--hostlist-exclude=lists/list-exclude-user.txt".into()));
+            assert!(gaming.contains(&"--ipset-exclude=lists/ipset-exclude.txt".into()));
+            assert!(gaming.contains(&"--ipset-exclude=lists/ipset-exclude-user.txt".into()));
+            assert!(!gaming.iter().any(|a| a.contains("list-general") || a.contains("list-auto") || a == "--hostlist-exclude=lists/list-exclude.txt"));
+            assert!(general.contains(&"--hostlist-exclude=lists/list-exclude.txt".into()));
+            assert_eq!(gaming.iter().filter(|a| a.starts_with("--lua-desync=")).collect::<Vec<_>>(),
+                       general.iter().filter(|a| a.starts_with("--lua-desync=")).collect::<Vec<_>>());
+            assert!(args.iter().position(|a| a == "--new=gaming_tls").unwrap() <
+                    args.iter().position(|a| a == "--new=domain_tls").unwrap());
+        }
+        let game = include_str!("../../../lists/list-gaming.txt");
+        assert_eq!(game, include_str!("../../../bin/lists/list-gaming.txt"));
+        for required in ["^login.live.com", "^login.microsoftonline.com", "xboxlive.com",
+                         "minecraftservices.com", "mojang.com", "minecraft.net",
+                         "modrinth.com", "freesmlauncher.org", "^api.github.com"] {
+            assert!(game.lines().any(|line| line == required), "{required}");
+        }
+        for forbidden in ["microsoft.com", "live.com", "microsoftonline.com", "windowsupdate.com",
+                          "githubusercontent.com", "akamai.net", "cloudfront.net"] {
+            assert!(!game.lines().any(|line| line == forbidden), "{forbidden}");
         }
     }
 
