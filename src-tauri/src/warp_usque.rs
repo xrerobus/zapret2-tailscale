@@ -84,6 +84,7 @@ pub struct WarpStatusView {
     pub last_error: Option<String>,
     pub exit_node_active: bool,
     pub paused_engine: bool,
+    pub coexist_zapret: bool,
     pub socks_port: u16,
     pub http_port: u16,
 }
@@ -603,9 +604,14 @@ impl WarpUsqueManager {
                 .as_ref()
                 .and_then(|s| s.pause.as_ref())
                 .is_some_and(Pause::paused),
+            coexist_zapret: inner.session.as_ref().is_some_and(Session::coexisting),
             socks_port: inner.prefs.socks_port,
             http_port: inner.prefs.http_port,
         }
+    }
+
+    pub fn coexisting(&self) -> bool {
+        self.inner.lock().session.as_ref().is_some_and(Session::coexisting)
     }
 
     fn take_proxy_cleanup(&self) -> Option<WarpFilterCleanup> {
@@ -636,11 +642,15 @@ impl WarpUsqueManager {
             .session
             .as_mut()
             .is_some_and(Session::dead);
-        if died || (self.tun() && blocked(s).await) {
+        let stale_coexist=self.inner.lock().session.as_ref().is_some_and(Session::coexisting) &&
+            !crate::engine::tunnel_guard::tun_coexist_ready();
+        if died || stale_coexist || (self.tun() && blocked(s).await) {
             let proxy = !self.tun();
             let filter = self.take_proxy_cleanup();
             let cause = if died {
                 "Процесс WARP завершился"
+            } else if stale_coexist {
+                "TUN остановлен: виртуальный интерфейс изменился"
             } else {
                 "TUN остановлен из-за Exit Node или недоступности службы"
             };
@@ -977,6 +987,7 @@ async fn start_attempt(
     ip: Ipv4Addr,
     request_id: Option<&str>,
     install_filter: bool,
+    coexist_zapret: bool,
 ) -> Result<Session, AttemptFailure> {
     w.check_cancelled(request_id)
         .map_err(AttemptFailure::fatal)?;
@@ -1072,6 +1083,13 @@ async fn start_attempt(
             let cfg = config(socks(port), true, listener, Some(ip), vec![], vec![]);
             ss.sing(state, rev, cfg, true, listener).await?;
             verify_warp(w, request_id, None).await?;
+            if coexist_zapret {
+                ss.enable_tun_coexist(state,*rev,ip).await?;
+                // Check real WARP traffic after restarting the bypass;
+                // do not announce a compatible tunnel based on a running PID.
+                verify_warp(w, request_id, None).await?;
+                verify_warp(w, request_id, Some(&proxy_url(prefs.mode,ss.port))).await?;
+            }
             if ss.dead() || blocked(state).await {
                 return Err("TUN остановлен или заблокирован Exit Node".into());
             }
@@ -1094,6 +1112,7 @@ async fn connect_warp(
     state: &AppState,
     rev: &mut u32,
     request_id: Option<&str>,
+    coexist_zapret: bool,
 ) -> Result<(Session, WarpTransport), String> {
     let w = &state.warp_usque;
     w.check_cancelled(request_id)?;
@@ -1111,6 +1130,7 @@ async fn connect_warp(
         return Err("Неполный конфиг WARP; проверьте регистрацию".into());
     }
     let tun = prefs.mode == WarpMode::Tun;
+    if coexist_zapret && !tun { return Err("Совместимость TUN требует режима TUN".into()); }
     if tun && crate::smart_route::active().await {
         return Err("Stop browser reserve before starting TUN".into());
     }
@@ -1121,7 +1141,7 @@ async fn connect_warp(
         return Err("TUN требует sing-box-lx и права администратора".into());
     }
     let mut errors = Vec::new();
-    for &install_filter in proxy_filter_attempts(tun) {
+    for &install_filter in proxy_filter_attempts(tun && !coexist_zapret) {
         if install_filter && !tun {
             // No reason to disturb a stopped, custom or Exit-Node-paused engine.
             let v=snapshot(state).await?;
@@ -1139,7 +1159,7 @@ async fn connect_warp(
             errors.push(format!("{label}: неверный IPv4 endpoint"));
             continue;
         };
-        match start_attempt(state, rev, w, &prefs, transport, ip, request_id, install_filter).await {
+        match start_attempt(state, rev, w, &prefs, transport, ip, request_id, install_filter, coexist_zapret).await {
             Ok(ss) => return Ok((ss, transport)),
             Err(failure) => {
                 errors.push(format!("{label}: {}", failure.error));
@@ -1155,6 +1175,7 @@ async fn connect_warp(
 pub async fn warp_usque_start(
     state: tauri::State<'_, AppState>,
     request_id: Option<String>,
+    coexist_zapret: Option<bool>,
 ) -> Result<WarpStatusView, String> {
     let mut rev = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
@@ -1166,7 +1187,7 @@ pub async fn warp_usque_start(
     {
         return Err("Неверный идентификатор WARP".into());
     }
-    let result = connect_warp(&state, &mut rev, request_id.as_deref()).await;
+    let result = connect_warp(&state, &mut rev, request_id.as_deref(), coexist_zapret.unwrap_or(false)).await;
     let (ss, transport) = match result {
         Ok(result) => result,
         Err(error) => {

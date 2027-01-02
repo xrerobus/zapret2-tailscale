@@ -430,7 +430,10 @@ pub async fn start_supervisor(
 ) -> Result<(), String> {
     let mut revision = state.start_gate.write().await;
     ensure_not_exiting(&state)?;
-    if state.vpn.tun() || state.warp_usque.tun() { return Err("Сначала отключите TUN".into()); }
+    if (state.vpn.tun() || state.warp_usque.tun()) &&
+        (custom_args.is_some() || !crate::engine::tunnel_guard::tun_coexist_ready()) {
+        return Err("Сначала отключите TUN или включите проверенный режим совместимости".into());
+    }
     if let Some(expected) = expected {
         // A restore or watchdog switch must act on the backend it measured.
         let backend = state.backend.read().clone();

@@ -34,8 +34,8 @@ export function TrafficSummary(){
     <small className="text-ink4">{({ru:'Оценка по локальным счётчикам с момента запуска приложения',uk:'Оцінка за локальними лічильниками',en:'Estimated from local counters while the app runs'})[language]}</small>
   </section>;
 }
-type VPN={active:number|null;profiles:{name:string}[];tun:boolean;protected:boolean; error?:string};
-type Warp={state:string;mode:string;last_error?:string};
+type VPN={active:number|null;profiles:{name:string}[];tun:boolean;protected:boolean;coexist_zapret?:boolean; error?:string};
+type Warp={state:string;mode:string;coexist_zapret?:boolean;last_error?:string};
 export function ConnectionCenter({status,tab,go}:{status:EngineViewStatus;tab:NavTab;go:(tab:NavTab)=>void}){
   const {language}=useI18n();
   const [vpn,setVpn]=useState<VPN>();
@@ -71,6 +71,8 @@ export function ConnectionCenter({status,tab,go}:{status:EngineViewStatus;tab:Na
   const active=vpn?.active!=null;
   const running=warp?.state==='running';
   const reason=exit?tr('Exit Node управляет маршрутами. Для запуска TUN отключите узел.','Для TUN вимкніть Exit Node.','Disconnect the Exit Node before starting TUN.'):
+    (running&&warp?.mode==='tun'&&warp.coexist_zapret)||(active&&vpn?.tun&&vpn.coexist_zapret)
+      ?tr('TUN + zapret: совместимый режим','TUN + zapret: сумісний режим','TUN + zapret: coexistence'):
     (running&&warp?.mode==='tun')||active&&vpn?.tun?tr('TUN приостанавливает обход','TUN призупиняє обхід','TUN pauses zapret2'):null;
   const tiles:[NavTab,string,boolean,string][]=[
     ['presets','zapret2',status.state==='running',status.state],

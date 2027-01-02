@@ -20,9 +20,9 @@ function savedIds(key:string):string[]{
 }
 const parts = (s: string) => s.split(/[,;\n]/).map(v => v.trim()).filter(Boolean);
 const labels = {
-  ru: ["Импорт", "Ссылка, HTTPS-подписка, base64, .conf или JSON", "Файл", "Подключить", "Отключить", "Напрямую", "Домены", "Процессы", "Профили", "Удалить профиль?", "Добавлено", "Ключи хранятся локально в data/vpn. Системный прокси не меняется.", "TUN приостановит zapret2. Требуются права администратора."],
+  ru: ["Импорт", "Ссылка, HTTPS-подписка, base64, .conf или JSON", "Файл", "Подключить", "Отключить", "Напрямую", "Домены", "Процессы", "Профили", "Удалить профиль?", "Добавлено", "Ключи хранятся локально в data/vpn. Системный прокси не меняется.", "TUN требует права администратора; по умолчанию zapret2 приостанавливается. Режим совместимости можно включить для sing-box."],
   uk: ["Імпорт", "Посилання, HTTPS-підписка, base64, .conf або JSON", "Файл", "Підключити", "Відключити", "Напряму", "Домени", "Процеси", "Профілі", "Видалити профіль?", "Додано", "Ключі збережено локально в data/vpn. Системний проксі не змінюється.", "TUN призупинить zapret2. Потрібні права адміністратора."],
-  en: ["Import", "Link, HTTPS subscription, base64, .conf or JSON", "File", "Connect", "Disconnect", "Bypass", "Domains", "Processes", "Profiles", "Delete profile?", "Added", "Keys are stored locally in data/vpn. System proxy stays unchanged.", "TUN pauses zapret2 and requires administrator privileges."]
+  en: ["Import", "Link, HTTPS subscription, base64, .conf or JSON", "File", "Connect", "Disconnect", "Bypass", "Domains", "Processes", "Profiles", "Delete profile?", "Added", "Keys are stored locally in data/vpn. System proxy stays unchanged.", "TUN requires administrator rights and pauses zapret2 by default; optional coexistence is available for sing-box."]
 };
 export default function VpnView() {
   const { language } = useI18n();

@@ -55,12 +55,74 @@ pub fn active(name: &str) -> bool {
     let Ok(p) = path(name) else { return false };
     matches!(OpenOptions::new().write(true).open(p),Err(e) if e.raw_os_error()==Some(32))
 }
-pub fn exclusion(args: &mut Vec<String>) -> io::Result<()> {
-    if !active("warp.lock") {
-        return Ok(());
+/// Experimental coexistence is valid only for the one built-in sing-box TUN.
+#[cfg(windows)]
+#[link(name = "vpn_guard", kind = "static")]
+extern "C" {
+    fn vpn_coexist_interface_index(index: *mut u32) -> u32;
+}
+
+fn tun_interface_index() -> io::Result<u32> {
+    #[cfg(windows)]
+    {
+        let mut index=0;
+        let error=unsafe { vpn_coexist_interface_index(&mut index) };
+        if error!=0 { return Err(io::Error::from_raw_os_error(error as i32)); }
+        if index==0 { return Err(io::Error::other("TUN interface index is zero")); }
+        Ok(index)
     }
-    let (ip, transport) = parse_warp_lease(&std::fs::read_to_string(path("warp.lock")?)?)?;
-    apply(args, ip, transport)
+    #[cfg(not(windows))]
+    Err(io::Error::other("TUN coexistence is Windows-only"))
+}
+
+fn parse_tun_lease(value: &str) -> io::Result<(u32,Ipv4Addr)> {
+    let (index,ip)=value.strip_prefix("v1:").and_then(|v|v.split_once(':'))
+        .ok_or_else(||io::Error::other("Invalid TUN coexistence lease"))?;
+    let index=index.parse::<u32>().map_err(io::Error::other)?;
+    let ip=ip.parse::<Ipv4Addr>().map_err(io::Error::other)?;
+    if index==0 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() ||
+        ip.is_broadcast() || ip.is_link_local() {
+        return Err(io::Error::other("Invalid TUN coexistence interface or endpoint"));
+    }
+    Ok((index,ip))
+}
+
+pub fn acquire_tun_coexist(endpoint: Ipv4Addr) -> io::Result<File> {
+    if !active("tun.lock") { return Err(io::Error::other("TUN ownership is missing")); }
+    let value=format!("v1:{}:{endpoint}",tun_interface_index()?);
+    parse_tun_lease(&value)?;
+    acquire_content("tun-coexist.lock",Some(&value))
+}
+
+fn read_tun_coexist() -> io::Result<(u32,Ipv4Addr)> {
+    if !active("tun.lock") || !active("tun-coexist.lock") {
+        return Err(io::Error::other("TUN coexistence is not active"));
+    }
+    let (index,endpoint)=parse_tun_lease(&std::fs::read_to_string(path("tun-coexist.lock")?)?)?;
+    if tun_interface_index()?!=index { return Err(io::Error::other("TUN interface changed")); }
+    Ok((index,endpoint))
+}
+
+pub fn tun_coexist_ready() -> bool { read_tun_coexist().is_ok() }
+
+/// Protect the virtual adapter, its assigned IPv4/IPv6 range and the pinned
+/// outer transport. No system route is changed by this filter.
+pub(crate) fn apply_tun(args:&mut Vec<String>,index:u32,ip:Ipv4Addr)->io::Result<()> {
+    parse_tun_lease(&format!("v1:{index}:{ip}"))?;
+    let rule=format!("not (ifIdx == {index} or (ip and (ip.SrcAddr == {ip} or ip.DstAddr == {ip} or (ip.SrcAddr >= 172.29.254.0 and ip.SrcAddr <= 172.29.254.3) or (ip.DstAddr >= 172.29.254.0 and ip.DstAddr <= 172.29.254.3))) or (ipv6 and ((ipv6.SrcAddr >= fdfe:dcba:9876:: and ipv6.SrcAddr <= fdfe:dcba:9876::3) or (ipv6.DstAddr >= fdfe:dcba:9876:: and ipv6.DstAddr <= fdfe:dcba:9876::3))))");
+    append_raw_filter(args,&rule)
+}
+
+pub fn exclusion(args: &mut Vec<String>) -> io::Result<()> {
+    if active("warp.lock") {
+        let (ip, transport) = parse_warp_lease(&std::fs::read_to_string(path("warp.lock")?)?)?;
+        apply(args, ip, transport)?;
+    }
+    if active("tun.lock") {
+        let (index,endpoint)=read_tun_coexist()?;
+        apply_tun(args,index,endpoint)?;
+    }
+    Ok(())
 }
 fn parse_warp_lease(value: &str) -> io::Result<(Ipv4Addr, WarpTransport)> {
     let (address, transport) = match value.strip_prefix("tcp:") {
@@ -75,10 +137,13 @@ pub(crate) fn apply(args: &mut Vec<String>, ip: Ipv4Addr, transport: WarpTranspo
         WarpTransport::Http2 => "tcp",
     };
     let rule=format!("not ({protocol} and ((ip.DstAddr == {ip} and {protocol}.DstPort == 443) or (ip.SrcAddr == {ip} and {protocol}.SrcPort == 443)))");
+    append_raw_filter(args,&rule)
+}
+fn append_raw_filter(args:&mut Vec<String>,rule:&str)->io::Result<()> {
     if let Some(arg) = args.iter_mut().find(|a| a.starts_with("--wf-raw-filter=")) {
         let old = arg.trim_start_matches("--wf-raw-filter=");
         if old.starts_with('@') {
-            return Err(io::Error::other("WARP: внешний фильтр WinDivert"));
+            return Err(io::Error::other("VPN/WARP: внешний фильтр WinDivert"));
         }
         *arg = format!("--wf-raw-filter=({old}) and {rule}");
     } else {
@@ -115,6 +180,20 @@ mod tests {
             external,
             vec![String::from("--wf-raw-filter=@external.txt")]
         );
+    }
+    #[test]
+    fn tun_lease_is_typed_and_filter_protects_adapter_and_endpoint() {
+        assert_eq!(parse_tun_lease("v1:42:192.0.2.1").unwrap(),(42,"192.0.2.1".parse().unwrap()));
+        for invalid in ["v1:0:192.0.2.1","v1:2:127.0.0.1","v1:42:192.0.2.1 or true","v2:42:192.0.2.1"] {
+            assert!(parse_tun_lease(invalid).is_err());
+        }
+        let mut args=vec!["--wf-raw-filter=outbound".into()];
+        apply_tun(&mut args,42,"192.0.2.1".parse().unwrap()).unwrap();
+        assert_eq!(args.len(),1);
+        assert!(args[0].contains("(outbound) and not (ifIdx == 42"));
+        assert!(args[0].contains("ip.SrcAddr == 192.0.2.1"));
+        assert!(args[0].contains("ip.DstAddr == 192.0.2.1"));
+        assert!(args[0].contains("ipv6.DstAddr <= fdfe:dcba:9876::3"));
     }
     #[cfg(windows)]
     #[test]

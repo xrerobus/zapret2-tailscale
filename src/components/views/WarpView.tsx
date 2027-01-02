@@ -22,6 +22,7 @@ interface WarpStatus {
   last_error: string | null;
   exit_node_active: boolean;
   paused_engine: boolean;
+  coexist_zapret?: boolean;
   socks_port: number;
   http_port: number;
 }
@@ -44,13 +45,14 @@ function fmtUptime(secs: number): string {
 }
 
 export const WarpView: React.FC = () => {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const w = t.warpUsque;
   const [status, setStatus] = useState<WarpStatus | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [coexistZapret, setCoexistZapret] = useState(false);
   const [socksPort, setSocksPort] = useState("1080");
   const [httpPort, setHttpPort] = useState("8000");
   const [teamDraft, setTeamDraft] = useState("");
@@ -146,7 +148,7 @@ export const WarpView: React.FC = () => {
     const requestId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
     startRequest.current = requestId;
     void run("start", async () => {
-      try { await invoke("warp_usque_start", { requestId }); }
+      try { await invoke("warp_usque_start", { requestId, coexistZapret: statusRef.current?.mode === "tun" && coexistZapret }); }
       finally { if (startRequest.current === requestId) startRequest.current = null; traceTime.current = Date.now(); }
     });
   };
@@ -326,7 +328,13 @@ export const WarpView: React.FC = () => {
             </button>
           ))}
         </div>
-        {status?.mode === "tun" && <p className="warp-note">{w.tunNote}</p>}
+        {status?.mode === "tun" && <><p className="warp-note">{w.tunNote}</p>
+          <label className="warp-note"><input type="checkbox" disabled={running || busy!==null}
+            checked={running ? !!status.coexist_zapret : coexistZapret} onChange={e=>setCoexistZapret(e.target.checked)}/>
+            {{ru:" TUN + zapret2 (экспериментально)",uk:" TUN + zapret2 (експериментально)",en:" TUN + zapret2 (experimental)"}[language]}</label>
+          <p className="warp-note">{{ru:"Один TUN. Внешнее соединение WARP и виртуальный адаптер исключены из захвата zapret.",
+              uk:"Один TUN. Зовнішнє з’єднання WARP та віртуальний адаптер виключено із захоплення zapret.",
+              en:"One TUN. The WARP transport and virtual adapter are excluded from zapret capture."}[language]}</p></>}
         <div className="warp-ports">
           <label>
             {w.socksPort}

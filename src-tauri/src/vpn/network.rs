@@ -10,6 +10,8 @@ pub struct Network {
     pub protect: bool,
     #[serde(default)]
     pub reconnect: bool,
+    #[serde(default)]
+    pub coexist_zapret: bool,
     pub port: u16,
     mtu: u16,
     stack: String,
@@ -36,6 +38,9 @@ impl Network {
             || !matches!(self.stack.as_str(), "system" | "mixed" | "gvisor")
         {
             return Err("Проверьте режим, порт и MTU".into());
+        }
+        if self.coexist_zapret && (!tun || self.engine!="sing" || self.protect || self.reconnect || !self.strict || !self.ipv6) {
+            return Err("Zapret + TUN: только sing-box, строгая маршрутизация и IPv6; Kill Switch и автопереподключение несовместимы".into());
         }
         if self.protect
             && (!tun
@@ -197,6 +202,21 @@ pub(crate) async fn wait_interface(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn coexistence_is_only_explicit_sing_tun_with_intact_strict_routes() {
+        let mut net: Network=serde_json::from_value(json!({
+            "engine":"sing","coexistZapret":true,"port":2080,"mtu":1500,
+            "stack":"mixed","localDns":false,"dns":"1.1.1.1","ipv6":true,
+            "strict":true,"lan":false,"sniff":true,"exclusions":[],"http":true
+        })).unwrap();
+        assert!(net.validate(true).is_ok());
+        net.protect=true;assert!(net.validate(true).is_err());
+        net.protect=false;net.reconnect=true;assert!(net.validate(true).is_err());
+        net.reconnect=false;net.strict=false;assert!(net.validate(true).is_err());
+        net.strict=true;net.ipv6=false;assert!(net.validate(true).is_err());
+        net.ipv6=true;net.engine="xray".into();assert!(net.validate(true).is_err());
+        net.engine="proxy".into();assert!(net.validate(false).is_err());
+    }
+    #[test]
     fn protected_mode_requires_full_tunnel() {
         let mut net: Network = serde_json::from_value(json!({
             "engine":"sing","protect":true,"port":2080,"mtu":1500,
@@ -222,6 +242,7 @@ mod tests {
             engine: "xray".into(),
             protect: false,
             reconnect: false,
+            coexist_zapret: false,
             port: 2080,
             mtu: 1500,
             stack: "mixed".into(),

@@ -57,3 +57,15 @@ extern "C" DWORD vpn_guard_open(HANDLE *out, UINT32 endpoint, UINT32 engine) {
     return err;
 }
 extern "C" void vpn_guard_close(HANDLE h) { FwpmEngineClose0(h); }
+
+// Resolve the exact built-in TUN adapter, rather than trusting a stored index.
+extern "C" DWORD vpn_coexist_interface_index(UINT32 *index) {
+    if (!index) return ERROR_INVALID_PARAMETER;
+    NET_LUID luid{};
+    DWORD err = ConvertInterfaceAliasToLuid(L"Zapret2Tunnel", &luid);
+    if (err) return err;
+    NET_IFINDEX actual = 0;
+    err = ConvertInterfaceLuidToIndex(&luid, &actual);
+    if (!err) *index = static_cast<UINT32>(actual);
+    return err;
+}

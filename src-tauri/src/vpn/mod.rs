@@ -67,6 +67,63 @@ impl Profile {
                 .ok_or("Нет порта")?,
         ))
     }
+    /// Resolve once before creating routes, and use that exact IPv4 for
+    /// the runtime config and its filter exclusion. Saved profiles stay intact.
+    async fn pinned_for_coexist(&self) -> Result<(Self,std::net::Ipv4Addr),String> {
+        let (host,port)=self.address()?;
+        let ip=if let Ok(ip)=host.parse::<std::net::Ipv4Addr>() { ip } else {
+            if host.parse::<std::net::Ipv6Addr>().is_ok() { return Err("TUN + Zapret requires an IPv4 endpoint".into()); }
+            tokio::time::timeout(Duration::from_secs(5),tokio::net::lookup_host((host,port))).await
+                .map_err(|_|"VPN IPv4 resolution timed out")?.map_err(|_|"VPN IPv4 resolution failed")?
+                .find_map(|s|match s.ip() { std::net::IpAddr::V4(ip)=>Some(ip),_=>None })
+                .ok_or("VPN server has no IPv4")?
+        };
+        Ok((self.pin_runtime(host,port,ip)?,ip))
+    }
+
+    fn pin_runtime(&self,host:&str,port:u16,ip:std::net::Ipv4Addr)->Result<Self,String> {
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() || ip.is_broadcast() || ip.is_multicast() {
+            return Err("Invalid TUN coexistence endpoint".into());
+        }
+        let mut p=self.clone();
+        let addr=ip.to_string();
+        let domain = host!=addr;
+        match p.kind.as_str() {
+            "MASQUE" => p.node["endpoint_v4"]=json!(addr),
+            "WIREGUARD" | "AWG" => {
+                if p.node["peers"].as_array().is_none_or(|peers| peers.len()!=1) {
+                    return Err("TUN + Zapret supports one WireGuard/AWG peer".into());
+                }
+                p.node["peers"][0]["address"]=json!(addr);
+            },
+            "MASQUE H2" | "MASQUE H3" => {
+                if domain && p.node["sni"].as_str().is_none_or(str::is_empty) { p.node["sni"]=json!(host); }
+                p.node["server"]=json!(addr);
+            },
+            _ => {
+                if domain {
+                    if p.node["tls"]["enabled"]==true && p.node["tls"]["server_name"].as_str().is_none_or(str::is_empty) {
+                        p.node["tls"]["server_name"]=json!(host);
+                    }
+                    let transport=p.node["transport"]["type"].as_str().unwrap_or("").to_owned();
+                    let authority=if (p.node["tls"]["enabled"]==true && port==443) ||
+                        (p.node["tls"]["enabled"]!=true && port==80) {host.to_owned()} else {format!("{host}:{port}")};
+                    if transport=="ws" && p.node["transport"]["headers"]["Host"].as_str().is_none_or(str::is_empty) {
+                        p.node["transport"]["headers"]["Host"]=json!(authority);
+                    }
+                    if transport=="xhttp" && p.node["transport"]["host"].as_str().is_none_or(str::is_empty) {
+                        p.node["transport"]["host"]=json!(host);
+                    }
+                    if transport=="http" && p.node["transport"]["host"].is_null() {
+                        p.node["transport"]["host"]=json!([host]);
+                    }
+                }
+                p.node["server"]=json!(addr);
+            }
+        }
+        Ok(p)
+    }
+
     fn new(kind: &str, name: &str, node: Value) -> Result<Self, String> {
         let mut p = Self {
             source: None,
@@ -157,7 +214,9 @@ impl Vpn {
         let died = self.session.lock().as_mut().is_some_and(|(_, s)| s.dead());
         // An unavailable supervisor must not silently release a protected session.
         let protected = self.session.lock().as_ref().is_some_and(|(_, s)| s.protected);
-        let conflict = if protected {
+        let stale_coexist = self.session.lock().as_ref().is_some_and(|(_,s)|s.coexisting()) &&
+            !crate::engine::tunnel_guard::tun_coexist_ready();
+        let conflict = stale_coexist || if protected {
             snapshot(state).await.is_ok_and(|s| s.exit_guard.exit_node_active)
         } else {
             self.tun() && blocked(state).await
@@ -190,6 +249,8 @@ impl Vpn {
             *self.error.lock() = Some(
                 if died {
                     "Ядро завершилось"
+                } else if stale_coexist {
+                    "TUN остановлен: виртуальный интерфейс изменился"
                 } else {
                     "TUN остановлен из-за Exit Node или недоступности службы"
                 }
@@ -229,7 +290,7 @@ pub fn vpn_status(state: State<'_, AppState>) -> Result<Value, String> {
     let lock = state.vpn.session.lock();
     let bypass = state.vpn.bypass.lock();
     Ok(
-        json!({"domains":bypass.0,"processes":bypass.1,"profiles":list,"active":lock.as_ref().map(|(id,_)|id),"port":lock.as_ref().map(|(_,s)|s.port),"tun":lock.as_ref().is_some_and(|(_,s)|s.pause.is_some()),"protected":lock.as_ref().is_some_and(|(_,s)|s.protected),"error":state.vpn.error.lock().clone()}),
+        json!({"domains":bypass.0,"processes":bypass.1,"profiles":list,"active":lock.as_ref().map(|(id,_)|id),"port":lock.as_ref().map(|(_,s)|s.port),"tun":lock.as_ref().is_some_and(|(_,s)|s.pause.is_some()),"protected":lock.as_ref().is_some_and(|(_,s)|s.protected),"coexist_zapret":lock.as_ref().is_some_and(|(_,s)|s.coexisting()),"error":state.vpn.error.lock().clone()}),
     )
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -397,8 +458,15 @@ pub async fn vpn_connect(
         return Err("Exit Node активен или недоступен статус службы".into());
     }
     let list = profiles()?;
-    let p = list.get(id).ok_or("Нет профиля")?;
-    p.verify_revision(expected_revision.as_deref())?;
+    let saved = list.get(id).ok_or("Нет профиля")?;
+    saved.verify_revision(expected_revision.as_deref())?;
+    let coexist=network.as_ref().is_some_and(|n|n.coexist_zapret);
+    if coexist && state.warp_usque.is_running() {
+        return Err("Сначала отключите WARP: одновременно только один TUN".into());
+    }
+    if let Some(net)=&network { net.validate(tun)?; }
+    let runtime=if coexist { Some(saved.pinned_for_coexist().await?) } else { None };
+    let p=runtime.as_ref().map(|(p,_)|p).unwrap_or(saved);
     if p.kind == "MTProto" {
         return Err("MTProto открывается в Telegram".into());
     }
@@ -485,6 +553,7 @@ pub async fn vpn_connect(
             };
             (node, bypass)
         };
+        let bypass=runtime.as_ref().map(|(_,ip)|*ip).or(bypass);
         let mut cfg = config(
             node,
             tun && !external,
@@ -502,6 +571,22 @@ pub async fn vpn_connect(
         cfg["route"]["find_process"] = json!(true);
         api_handle = Some(manager::api(&mut cfg)?);
         ss.sing(&state, &mut rev, cfg, tun, port).await?;
+        if coexist {
+            ss.enable_tun_coexist(&state,*rev,bypass.ok_or("TUN + Zapret requires pinned IPv4")?).await?;
+            // Verify the live local VPN proxy after the bypass has resumed.
+            let proxy=reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|_|"VPN proxy")?;
+            let client=reqwest::Client::builder().no_proxy().proxy(proxy)
+                .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8))
+                .build().map_err(|_|"VPN check setup")?;
+            let mut ok=false;
+            for _ in 0..2 {
+                if client.get("https://www.gstatic.com/generate_204").send().await
+                    .is_ok_and(|r|r.status()==reqwest::StatusCode::NO_CONTENT) { ok=true;break; }
+            }
+            if !ok || ss.dead() || blocked(&state).await {
+                return Err("VPN не подтверждён после запуска zapret; совместимый TUN отменён".into());
+            }
+        }
         if !external && network.as_ref().is_some_and(|n| n.protect) {
             ss.guard(Some(bypass.ok_or("Нет IPv4 сервера")?), "sing")?;
         }
@@ -572,6 +657,16 @@ mod tests {
             import::parse("wireguard://demo@192.0.2.1:443?address=10.1.1.2/32&publickey=a+b%2Bc")
                 .unwrap();
         assert_eq!(wg[0].node["peers"][0]["public_key"], "a+b+c");
+    }
+    #[test]
+    fn coexistence_pins_runtime_endpoint_without_changing_tls_or_saved_profile() {
+        let p=import::parse("vless://11111111-2222-4333-8444-555555555555@example.org:443?security=tls&type=ws&path=%2Fa#QA").unwrap().remove(0);
+        let q=p.pin_runtime("example.org",443,"192.0.2.1".parse().unwrap()).unwrap();
+        assert_eq!(p.address().unwrap().0,"example.org");
+        assert_eq!(q.address().unwrap().0,"192.0.2.1");
+        assert_eq!(q.node["tls"]["server_name"],"example.org");
+        assert_eq!(q.node["transport"]["path"],"/a");
+        assert!(p.pin_runtime("example.org",443,"127.0.0.1".parse().unwrap()).is_err());
     }
     #[test]
     fn imports() {

@@ -56,13 +56,13 @@ let simulatedPid = 1000;
 let engineRevision = 0;
 let autostart = false;
 const previewVpnProfiles = [{uid:'demo1',revision:'demo1-rev',kind:'VLESS',name:'Demo · Helsinki'},{uid:'demo2',revision:'demo2-rev',kind:'AWG',name:'Demo · Berlin'}];
-let previewVpnActive:number|null=null,previewVpnTun=false;
+let previewVpnActive:number|null=null,previewVpnTun=false,previewVpnCoexist=false;
 type DemoSmart = {running:boolean;pac_url:string|null;domains:string[];vpn_name:string|null;routes:{host:string;route:string}[]};
 const demoSmartStopped=():DemoSmart=>({running:false,pac_url:null,domains:[],vpn_name:null,routes:[]});
 let demoSmart=demoSmartStopped();
 const cancelledVpnScans=new Set<string>();
 const demoWarpTeams=new Set<string>();
-const demoWarp={state:'stopped',mode:'socks5',registered:false,team:null as string|null,personal_registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080,pid:null as number|null,uptime_secs:0,proxy:null as string|null,warp:null as string|null,transport:null as string|null,last_error:null,exit_node_active:false,paused_engine:false};
+const demoWarp={state:'stopped',mode:'socks5',registered:false,team:null as string|null,personal_registered:false,binary_present:true,core_present:true,socks_port:1080,http_port:8080,pid:null as number|null,uptime_secs:0,proxy:null as string|null,warp:null as string|null,transport:null as string|null,last_error:null,exit_node_active:false,paused_engine:false,coexist_zapret:false};
 let previewWarpRevision=0;
 const previewNetwork: NetworkContext = {
   id: 'demo-network', selection_token:'demo', kind: 'wifi', metered: false, economy_mode: 'auto', economy: false,
@@ -242,7 +242,7 @@ mockIPC(async (command, payload) => {
       return demoSmart;
     }
     case 'smart_stop': demoSmart=demoSmartStopped();return;
-    case 'vpn_status': return {profiles:previewVpnProfiles,active:previewVpnActive,tun:previewVpnTun,protected:false,port:previewVpnActive===null?null:2080,domains:[],processes:[]};
+    case 'vpn_status': return {profiles:previewVpnProfiles,active:previewVpnActive,tun:previewVpnTun,coexist_zapret:previewVpnCoexist,protected:false,port:previewVpnActive===null?null:2080,domains:[],processes:[]};
     case 'vpn_ping': {
       const p=previewVpnProfiles[Number(args?.id)];
       const run=String(args?.runId??'');
@@ -260,9 +260,9 @@ mockIPC(async (command, payload) => {
       if(args?.tun&&demoSmart.running)throw new Error('Stop browser reserve before TUN');
       const p=previewVpnProfiles[Number(args?.id)];
       if(!p||(args?.expectedRevision&&args.expectedRevision!==p.revision))throw new Error('VPN profile changed');
-      previewVpnActive=Number(args?.id);previewVpnTun=Boolean(args?.tun);return;
+      previewVpnActive=Number(args?.id);previewVpnTun=Boolean(args?.tun);previewVpnCoexist=previewVpnTun&&Boolean((args?.network as {coexistZapret?:boolean}|undefined)?.coexistZapret);return;
     }
-    case 'vpn_stop': previewVpnActive=null;previewVpnTun=false;return;
+    case 'vpn_stop': previewVpnActive=null;previewVpnTun=false;previewVpnCoexist=false;return;
     case 'vpn_traffic': return {};
     case 'vpn_totals': return null;
     case 'warp_usque_status': case 'warp_usque_refresh_trace': return {...demoWarp};
@@ -297,11 +297,11 @@ mockIPC(async (command, payload) => {
       demoWarp.state='starting';
       await new Promise(resolve=>setTimeout(resolve,200));
       if(revision!==previewWarpRevision)return {...demoWarp};
-      demoWarp.state='running';demoWarp.transport='h2';demoWarp.warp='on';demoWarp.pid=1234;
+      demoWarp.state='running';demoWarp.transport='h2';demoWarp.warp='on';demoWarp.pid=1234;demoWarp.coexist_zapret=demoWarp.mode==='tun'&&Boolean(args?.coexistZapret);demoWarp.paused_engine=demoWarp.mode==='tun'&&!demoWarp.coexist_zapret;
       demoWarp.proxy=demoWarp.mode==='tun'?null:'127.0.0.1:'+(demoWarp.mode==='http'?demoWarp.http_port:demoWarp.socks_port);
       return {...demoWarp};
     }
-    case 'warp_usque_stop': ++previewWarpRevision;demoWarp.state='stopped';demoWarp.transport=demoWarp.warp=demoWarp.proxy=demoWarp.pid=null;return {...demoWarp};
+    case 'warp_usque_stop': ++previewWarpRevision;demoWarp.state='stopped';demoWarp.coexist_zapret=false;demoWarp.paused_engine=false;demoWarp.transport=demoWarp.warp=demoWarp.proxy=demoWarp.pid=null;return {...demoWarp};
     case 'exit_diagnostics': return [true,false,true];
     case 'list_domain_files': case 'read_domain_list': return [];
     case 'get_app_split_config': return { mode: 'disabled', apps: [] };

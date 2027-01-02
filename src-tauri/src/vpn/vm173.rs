@@ -288,3 +288,51 @@ async fn isolated_vm() {
     }
     assert_eq!(failed, 0);
 }
+
+
+/// Real TUN routes plus a narrowly scoped, actual WinDivert process on the
+/// disposable hosted runner. No user account, traffic or host is involved.
+#[tokio::test]
+#[ignore]
+async fn isolated_vm_tun_coexistence() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
+    assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
+    let endpoint=available(0).unwrap();
+    let relay=mock(endpoint).await;
+    let curl=std::path::Path::new(r"C:\Windows\System32\curl.exe");
+    let direct=trace(curl,None).await.expect("direct baseline");
+    let mut ss=Session::new().unwrap();
+    ss.lease=Some(crate::engine::tunnel_guard::acquire("tun.lock",None).unwrap());
+    assert!(!crate::engine::tunnel_guard::tun_coexist_ready());
+    let ip=std::net::Ipv4Addr::new(192,0,2,100);
+    let port=available(0).unwrap();
+    let cfg=config(socks(endpoint),true,port,Some(ip),vec![],vec![]);
+    let mut cmd=command(&core().unwrap());
+    cmd.args(["run","-c","stdin"]).stdin(std::process::Stdio::piped());
+    let mut child=launch(&mut cmd,&ss.job).unwrap();
+    child.stdin.take().unwrap().write_all(cfg.to_string().as_bytes()).await.unwrap();
+    wait_ready(&mut child,port).await.unwrap();
+    ss.children.push(child);
+    network::wait_interface("Zapret2Tunnel").await.unwrap();
+    ss.coexist_lease=Some(crate::engine::tunnel_guard::acquire_tun_coexist(ip).unwrap());
+    assert!(crate::engine::tunnel_guard::tun_coexist_ready());
+    let mut args=vec!["--wf-tcp-out=443".to_owned(),"--wf-raw-filter=ip.DstAddr == 192.0.2.200".to_owned()];
+    crate::engine::tunnel_guard::exclusion(&mut args).unwrap();
+    // Base raw filter matches a documentation-only destination. The engine
+    // opens a real WinDivert handle but cannot intercept the runner's traffic.
+    let engine=binary("winws2.exe").expect("pinned winws2");
+    let mut command=command(&engine);
+    command.args(&args);
+    let child=launch(&mut command,&ss.job).unwrap();
+    ss.children.push(child);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!ss.dead(),"WinDivert and sing-box TUN must both remain running");
+    assert_eq!(trace(curl,None).await.as_deref(),Some("mock"),"TUN routing must survive starting WinDivert");
+    assert_eq!(trace(curl,Some(port)).await.as_deref(),Some("mock"),"Local VPN proxy must survive starting WinDivert");
+    let _=ss.stop().await;
+    relay.abort();let _=relay.await;
+    assert!(!crate::engine::tunnel_guard::tun_coexist_ready(),"Coexistence permit must be released");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(trace(curl,None).await.as_deref(),Some(direct.as_str()),"Direct route restored");
+    eprintln!("QA_TUN_AND_WINDIVERT_COEXIST_OK");
+}

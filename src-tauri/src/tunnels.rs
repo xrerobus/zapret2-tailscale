@@ -106,6 +106,7 @@ pub struct Pause {
     strategy: Option<String>,
     revision: u32,
     attempts: u8,
+    reload_live: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,11 +162,12 @@ pub async fn pause(s: &AppState, rev: &mut u32) -> Result<Pause, String> {
         strategy,
         revision: *rev,
         attempts: 0,
+        reload_live: false,
     })
 }
 impl Pause {
     pub fn paused(&self) -> bool {
-        self.strategy.is_some()
+        self.strategy.is_some() && !self.reload_live
     }
 
     pub fn remember(v: &crate::engine::supervisor::SupervisorStatus, revision: u32) -> Option<Self> {
@@ -177,7 +179,7 @@ impl Pause {
         if state != SupervisorState::Running || custom {
             return None;
         }
-        Some(Self { strategy: Some(strategy?), revision, attempts: 0 })
+        Some(Self { strategy: Some(strategy?), revision, attempts: 0, reload_live: false })
     }
 
     pub fn at_revision(mut self, revision: u32) -> Self {
@@ -200,7 +202,28 @@ impl Pause {
         }
     }
 
-    pub async fn resume(self, s: &AppState, revision: u32) -> Result<(), String> {
+    pub async fn resume(mut self, s: &AppState, revision: u32) -> Result<(), String> {
+        // A coexisting strategy carries the old TUN filter. Once the owned
+        // TUN is gone, rebuild the currently selected named strategy, even
+        // if the user changed presets. Never start a manually stopped engine.
+        if self.reload_live && !s.vpn.tun() && !s.warp_usque.tun() {
+            let v=match snapshot(s).await {
+                Ok(v)=>v,
+                Err(error)=>return self.defer(s,&error,true),
+            };
+            self.reload_live=false;
+            if v.state==SupervisorState::Running && !v.active_custom_args &&
+                v.pid.is_some_and(|p|p>0) && !v.exit_guard.exit_node_active &&
+                v.exit_guard.last_error.is_none() && !v.exit_guard.paused && !v.exit_guard.resume_pending {
+                let current=Pause::remember(&v,revision).ok_or("Missing live strategy for TUN cleanup")?;
+                let id=current.strategy.clone().ok_or("Missing live strategy")?;
+                let b=s.backend.read().clone();
+                if let Err(error)=b.stop().await { return current.defer(s,&error,true); }
+                if let Err(error)=b.start(Some(id.clone()),None).await { return current.defer(s,&error,true); }
+                if let Err(error)=await_named_engine(s,&id).await { return current.defer(s,&error,true); }
+                return Ok(());
+            }
+        }
         if self.revision != revision || self.strategy.is_none() {
             return Ok(());
         }
@@ -350,6 +373,7 @@ pub struct Session {
     local_filter: Option<LocalFilter>,
     pub protected: bool,
     pub lease: Option<std::fs::File>,
+    pub coexist_lease: Option<std::fs::File>,
     pub children: Vec<Child>,
     pub(crate) job: JobObject,
     pub pause: Option<Pause>,
@@ -367,6 +391,7 @@ impl Session {
             local_filter: None,
             protected: false,
             lease: None,
+            coexist_lease: None,
             children: vec![],
             job: JobObject::create().map_err(|e| e.to_string())?,
             pause: None,
@@ -509,6 +534,9 @@ impl Session {
         // Only VPN can enter here with an existing WARP TUN. Transfer its
         // pause token so stopping VPN restores the original strategy.
         if s.warp_usque.tun() {
+            if s.warp_usque.coexisting() {
+                return Err("Сначала отключите совместимый WARP TUN".into());
+            }
             self.pause = s.warp_usque.stop().await;
         }
         self.lease = Some(
@@ -519,6 +547,29 @@ impl Session {
         }
         Ok(())
     }
+    pub fn coexisting(&self) -> bool { self.coexist_lease.is_some() }
+
+    /// The original engine is paused during TUN creation. Resume only once the
+    /// exact virtual interface and pinned server are available for the filter.
+    pub async fn enable_tun_coexist(&mut self, s:&AppState, revision:u32,
+        endpoint:std::net::Ipv4Addr) -> Result<(),String> {
+        if blocked(s).await { return Err("Exit Node / supervisor conflict".into()); }
+        let pause=self.pause.as_mut().ok_or("No owned TUN session")?;
+        if pause.revision!=revision { return Err("TUN ownership changed".into()); }
+        self.coexist_lease=Some(crate::engine::tunnel_guard::acquire_tun_coexist(endpoint)
+            .map_err(|e|format!("TUN coexistence: {e}"))?);
+        pause.reload_live=true;
+        if let Some(id)=pause.strategy.clone() {
+            let b=s.backend.read().clone();
+            b.start(Some(id.clone()),None).await?;
+            await_named_engine(s,&id).await?;
+        }
+        if blocked(s).await || !crate::engine::tunnel_guard::tun_coexist_ready() {
+            return Err("TUN coexistence became invalid".into());
+        }
+        Ok(())
+    }
+
     pub async fn sing(
         &mut self,
         s: &AppState,

@@ -955,7 +955,8 @@ impl Supervisor {
         _guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), ProcessError> {
         #[cfg(windows)]
-        if super::tunnel_guard::active("tun.lock") {
+        if super::tunnel_guard::active("tun.lock") &&
+            (custom_args.is_some() || !super::tunnel_guard::tun_coexist_ready()) {
             return Err(ProcessError::SpawnFailed(std::io::Error::other("Отключите TUN перед запуском zapret2")));
         }
         // SECURITY (M-1): fail-closed privilege gate lives INSIDE the start
@@ -5478,6 +5479,29 @@ mod tests {
             .map(|p| start + 1 + p)
             .unwrap_or(args.len());
         &args[start..end]
+    }
+
+    #[test]
+    fn tun_exp1_filter_preserves_profiles_and_native_parser() {
+        let original=imported_test_args("kinlay0-exp1",None);
+        let mut args=original.clone();
+        crate::engine::tunnel_guard::apply_tun(&mut args,42,"192.0.2.1".parse().unwrap()).unwrap();
+        assert_eq!(args[..original.len()],original[..]);
+        assert!(args.last().unwrap().contains("ifIdx == 42"));
+        #[cfg(windows)]
+        if matches!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true")) &&
+            matches!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted")) {
+            if let Some(exe)=std::env::var_os("ZAPRET_TEST_ENGINE") {
+                use std::os::windows::process::CommandExt;
+                let mut command=std::process::Command::new(exe);
+                command.env("__COMPAT_LAYER","RunAsInvoker")
+                    .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin"))
+                    .creation_flags(0x08000000).arg("--dry-run").args(&args);
+                let out=bounded_dry_run(&mut command).expect("EXP1 TUN dry-run");
+                assert!(out.status.success(),"{} {}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+                eprintln!("EXP1 TUN native dry-run passed");
+            }
+        }
     }
 
     #[test]
