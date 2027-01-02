@@ -1,0 +1,36 @@
+# Gaming authentication, launcher manifests and resource CDNs.
+# Broad Microsoft, Live, Windows Update and shared CDN roots are not included.
+^login.live.com
+^login.microsoftonline.com
+^login.microsoft.com
+^account.live.com
+^login.microsoftonline-p.com
+^displaycatalog.mp.microsoft.com
+^licensing.mp.microsoft.com
+^purchase.mp.microsoft.com
+^storeedgefd.dsx.mp.microsoft.com
+xboxlive.com
+xbox.com
+xboxservices.com
+minecraft.net
+minecraftservices.com
+mojang.com
+multimc.org
+prismlauncher.org
+freesmlauncher.org
+modrinth.com
+curseforge.com
+forgecdn.net
+minecraftforge.net
+fabricmc.net
+quiltmc.org
+neoforged.net
+atlauncher.com
+technicpack.net
+feed-the-beast.com
+^download.nodecdn.net
+^api.github.com
+^github.com
+^raw.githubusercontent.com
+^objects.githubusercontent.com
+^release-assets.githubusercontent.com
