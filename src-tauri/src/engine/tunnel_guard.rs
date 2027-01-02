@@ -74,7 +74,8 @@ pub(crate) fn apply(args: &mut Vec<String>, ip: Ipv4Addr, transport: WarpTranspo
         WarpTransport::Quic => "udp",
         WarpTransport::Http2 => "tcp",
     };
-    let rule=format!("not ({protocol} and ((ip.DstAddr == {ip} and {protocol}.DstPort == 443) or (ip.SrcAddr == {ip} and {protocol}.SrcPort == 443)))");
+    // Explicit complement: WinDivert cannot negate an entire expression.
+    let rule=format!("(!{protocol} or !ip or ((ip.DstAddr != {ip} or {protocol}.DstPort != 443) and (ip.SrcAddr != {ip} or {protocol}.SrcPort != 443)))");
     if let Some(arg) = args.iter_mut().find(|a| a.starts_with("--wf-raw-filter=")) {
         let old = arg.trim_start_matches("--wf-raw-filter=");
         if old.starts_with('@') {
@@ -94,8 +95,8 @@ mod tests {
         let mut args = vec!["--wf-raw-filter=outbound".into()];
         apply(&mut args, "192.0.2.1".parse().unwrap(), WarpTransport::Quic).unwrap();
         assert_eq!(args.len(), 1);
-        assert!(args[0].contains("(outbound) and not"));
-        assert!(args[0].contains("udp.DstPort == 443"));
+        assert!(args[0].contains("(outbound) and (!udp"));
+        assert!(args[0].contains("udp.DstPort != 443"));
     }
     #[test]
     fn http2_exclusion_is_scoped_to_tcp_endpoint_and_unchanged_legacy_lease() {
@@ -108,7 +109,7 @@ mod tests {
         assert!(parse_warp_lease("tcp:192.0.2.1 or true").is_err());
         let mut args = vec!["--wf-raw-filter=outbound".into()];
         apply(&mut args, ip, WarpTransport::Http2).unwrap();
-        assert_eq!(args[0], "--wf-raw-filter=(outbound) and not (tcp and ((ip.DstAddr == 192.0.2.1 and tcp.DstPort == 443) or (ip.SrcAddr == 192.0.2.1 and tcp.SrcPort == 443)))");
+        assert_eq!(args[0], "--wf-raw-filter=(outbound) and (!tcp or !ip or ((ip.DstAddr != 192.0.2.1 or tcp.DstPort != 443) and (ip.SrcAddr != 192.0.2.1 or tcp.SrcPort != 443)))");
         let mut external = vec!["--wf-raw-filter=@external.txt".into()];
         assert!(apply(&mut external, ip, WarpTransport::Http2).is_err());
         assert_eq!(
